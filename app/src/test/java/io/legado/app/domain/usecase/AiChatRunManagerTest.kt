@@ -13,6 +13,7 @@ import io.legado.app.domain.gateway.AiStreamEvent
 import io.legado.app.domain.gateway.AiTextGateway
 import io.legado.app.domain.gateway.AiToolGateway
 import io.legado.app.domain.model.AiAvailableModel
+import io.legado.app.domain.model.AiChatPromptMessage
 import io.legado.app.domain.model.AiGenerateRequest
 import io.legado.app.domain.model.AiGenerateResponse
 import io.legado.app.domain.model.AiGenerationParams
@@ -34,6 +35,8 @@ import io.legado.app.domain.model.AiToolCall
 import io.legado.app.domain.model.AiToolDefinition
 import io.legado.app.domain.model.AiToolResult
 import io.legado.app.domain.model.AiChatRunState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -800,6 +803,245 @@ class AiChatRunManagerTest {
         assertTrue(toolPart.output.contains("执行状态未知"))
     }
 
+    @Test
+    fun `strict checkpoint rejects zero row streaming update`() = runBlocking {
+        val chat = FakeAiChatGateway().apply { updateStreamingZeroRows = true }
+        val text = FakeAiTextGateway(
+            events = listOf(toolDelta("call_1", name = "read_tool"))
+        )
+        val tool = FakeAiToolGateway(confirmTools = emptySet())
+        val manager = newManager(chat, text, tool).apply {
+            draftFlushIntervalMillis = 10_000L
+        }
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(0, tool.executeCalls.get())
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        val parts = AiMessagePartJson.decode(assistant.partsJson)
+        val toolPart = parts.filterIsInstance<AiMessagePart.Tool>().single()
+        assertEquals(AiToolApprovalState.DENIED, toolPart.approvalState)
+        assertTrue(toolPart.output.contains("未执行"))
+        assertTrue(
+            parts.filterIsInstance<AiMessagePart.Text>()
+                .joinToString("\n") { it.text }
+                .contains("Streaming draft is missing")
+        )
+    }
+
+    @Test
+    fun `canceling before tool execution records cancellation reason`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val updateStarted = CompletableDeferred<Unit>()
+        chat.updateStreamingHook = {
+            updateStarted.complete(Unit)
+            awaitCancellation()
+        }
+        val text = FakeAiTextGateway(
+            events = listOf(toolDelta("call_1", name = "read_tool"))
+        )
+        val tool = FakeAiToolGateway(confirmTools = emptySet())
+        val manager = newManager(chat, text, tool).apply {
+            draftFlushIntervalMillis = 10_000L
+        }
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) { updateStarted.await() }
+        val runId = manager.activeRuns.value["chat"]!!.runId
+        manager.stop("chat", runId)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(0, tool.executeCalls.get())
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        val toolPart = AiMessagePartJson.decode(assistant.partsJson)
+            .filterIsInstance<AiMessagePart.Tool>()
+            .single()
+        assertEquals(AiToolApprovalState.DENIED, toolPart.approvalState)
+        assertTrue(toolPart.output.contains("用户已停止"))
+        assertTrue(!toolPart.output.contains("保存失败"))
+    }
+
+    @Test
+    fun `canceling during tool execution records unknown execution state`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val toolStarted = CompletableDeferred<Unit>()
+        val tool = FakeAiToolGateway(
+            confirmTools = emptySet(),
+            executeHook = {
+                toolStarted.complete(Unit)
+                awaitCancellation()
+            }
+        )
+        val text = FakeAiTextGateway(
+            events = listOf(toolDelta("call_1", name = "read_tool"))
+        )
+        val manager = newManager(chat, text, tool).apply {
+            draftFlushIntervalMillis = 10_000L
+        }
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) { toolStarted.await() }
+        val runId = manager.activeRuns.value["chat"]!!.runId
+        manager.stop("chat", runId)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(1, tool.executeCalls.get())
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        val toolPart = AiMessagePartJson.decode(assistant.partsJson)
+            .filterIsInstance<AiMessagePart.Tool>()
+            .single()
+        assertEquals(AiToolApprovalState.APPROVED, toolPart.approvalState)
+        assertTrue(toolPart.output.contains("执行状态未知"))
+    }
+
+    @Test
+    fun `canceling after tool result keeps result and skips remaining tools`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val secondUpdateStarted = CompletableDeferred<Unit>()
+        var updateCalls = 0
+        chat.updateStreamingHook = {
+            updateCalls++
+            if (updateCalls == 2) {
+                secondUpdateStarted.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        val text = FakeAiTextGateway(
+            listOf(
+                toolDelta("call_done", index = 0, name = "read_tool"),
+                toolDelta("call_skip", index = 1, name = "read_tool")
+            )
+        )
+        val tool = FakeAiToolGateway(confirmTools = emptySet())
+        val manager = newManager(chat, text, tool).apply {
+            draftFlushIntervalMillis = 10_000L
+        }
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) { secondUpdateStarted.await() }
+        val runId = manager.activeRuns.value["chat"]!!.runId
+        manager.stop("chat", runId)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(1, tool.executeCalls.get())
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        val tools = AiMessagePartJson.decode(assistant.partsJson)
+            .filterIsInstance<AiMessagePart.Tool>()
+            .associateBy { it.toolCallId }
+        assertEquals("ok-result", tools.getValue("call_done").output)
+        assertEquals(AiToolApprovalState.AUTO, tools.getValue("call_done").approvalState)
+        assertEquals(AiToolApprovalState.DENIED, tools.getValue("call_skip").approvalState)
+        assertTrue(tools.getValue("call_skip").output.contains("用户已停止"))
+    }
+
+    @Test
+    fun `recovery failure blocks new request and retries after recovery recovers`() = runBlocking {
+        val chat = FakeAiChatGateway().apply {
+            getStreamingMessagesFailure = "db unavailable"
+        }
+        val text = FakeAiTextGateway(listOf(AiStreamEvent.Content("hello")))
+        val manager = newManager(chat, text, FakeAiToolGateway())
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+        assertTrue(chat.allMessages.isEmpty())
+        assertEquals("db unavailable", manager.notices.value["chat"]?.single()?.message)
+
+        chat.getStreamingMessagesFailure = null
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        val assistant = chat.allMessages.single {
+            it.role == AiMessageRole.ASSISTANT &&
+                it.status == AiMessageStatus.COMPLETED.name
+        }
+        assertTrue(assistant.isSelected)
+        assertEquals(1, chat.allMessages.count { it.role == AiMessageRole.USER })
+    }
+
+    @Test
+    fun `empty tool output is paired with its tool call in next request`() = runBlocking {
+        val useCase = AiChatGenerationUseCase(
+            aiTextGateway = FakeAiTextGateway(emptyList()),
+            aiToolGateway = FakeAiToolGateway(),
+            aiProfileGateway = FakeAiProfileGateway(),
+            aiChatGateway = FakeAiChatGateway(),
+            aiMemoryGateway = FakeAiMemoryGateway()
+        )
+        val history = listOf(
+            AiChatPromptMessage(
+                role = AiMessageRole.USER,
+                content = "question",
+                parts = listOf(AiMessagePart.Text("question")),
+                createdAt = 1L
+            ),
+            AiChatPromptMessage(
+                role = AiMessageRole.ASSISTANT,
+                content = "",
+                parts = listOf(
+                    AiMessagePart.Tool(
+                        toolCallId = "call_empty",
+                        toolName = "read_tool",
+                        input = "{}",
+                        output = "",
+                        approvalState = AiToolApprovalState.AUTO
+                    )
+                ),
+                createdAt = 2L
+            )
+        )
+
+        val request = useCase.buildRequest("next", history, AiReasoningLevel.AUTO)
+        val assistantCall = request.messages.single {
+            it.role == AiMessageRole.ASSISTANT && it.toolCalls.isNotEmpty()
+        }
+        val toolResponse = request.messages.single { it.role == AiMessageRole.TOOL }
+        assertEquals("call_empty", assistantCall.toolCalls.single().id)
+        assertEquals("call_empty", toolResponse.toolCallId)
+        assertEquals("", toolResponse.content)
+    }
+
+    @Test
+    fun `tool trace accumulates chunks without using return values`() {
+        val trace = ToolTraceBuilder()
+        trace.beginResponse()
+        trace.append(
+            AiStreamEvent.ToolCallDelta(
+                id = "call_1",
+                index = 0,
+                name = "read_tool",
+                argumentsDelta = "{\"a\":",
+                rawType = "tool_call"
+            )
+        )
+        trace.append(
+            AiStreamEvent.ToolCallDelta(
+                id = null,
+                index = 0,
+                name = null,
+                argumentsDelta = "1}",
+                rawType = "tool_call"
+            )
+        )
+
+        val part = trace.toParts().single()
+        assertEquals("{\"a\":1}", part.input)
+        assertEquals("read_tool", part.toolName)
+    }
+
     private fun newManager(
         chat: FakeAiChatGateway,
         text: FakeAiTextGateway,
@@ -862,7 +1104,8 @@ class AiChatRunManagerTest {
     private class FakeAiToolGateway(
         private val failingIds: Set<String> = emptySet(),
         private val confirmTools: Set<String> = setOf("save_memory"),
-        private val emptyResultIds: Set<String> = emptySet()
+        private val emptyResultIds: Set<String> = emptySet(),
+        private val executeHook: (suspend () -> Unit)? = null
     ) : AiToolGateway {
         val executeCalls = AtomicInteger(0)
 
@@ -878,6 +1121,7 @@ class AiChatRunManagerTest {
 
         override suspend fun execute(call: AiToolCall): AiToolResult {
             executeCalls.incrementAndGet()
+            executeHook?.invoke()
             if (call.id in failingIds) error("boom")
             return AiToolResult(
                 call.id,
@@ -905,6 +1149,9 @@ class AiChatRunManagerTest {
         var markInterruptedFailure: String? = null
         var updateStreamingFailure: String? = null
         var updateStreamingFailOnCall: Int? = null
+        var updateStreamingZeroRows: Boolean = false
+        var updateStreamingHook: (suspend () -> Unit)? = null
+        var getStreamingMessagesFailure: String? = null
         private var updateStreamingCalls = 0
 
         val allMessages: List<AiChatMessage> get() = synchronized(this) { messages.toList() }
@@ -946,7 +1193,10 @@ class AiChatRunManagerTest {
             }
         }
 
-        override suspend fun getStreamingMessages(): List<AiChatMessage> = streamingMessages()
+        override suspend fun getStreamingMessages(): List<AiChatMessage> {
+            getStreamingMessagesFailure?.let { error(it) }
+            return streamingMessages()
+        }
 
         fun streamingMessages(): List<AiChatMessage> = synchronized(this) {
             messages.filter { it.status == AiMessageStatus.STREAMING.name }
@@ -1085,12 +1335,16 @@ class AiChatRunManagerTest {
             messageId: String,
             parts: List<AiMessagePart>,
             thinkingDuration: Int
-        ) {
-            synchronized(this) {
+        ): Boolean {
+            updateStreamingHook?.invoke()
+            return synchronized(this) {
                 updateStreamingCalls++
                 updateStreamingFailure?.let { error(it) }
                 if (updateStreamingFailOnCall == updateStreamingCalls) {
                     error("checkpoint failed")
+                }
+                if (updateStreamingZeroRows) {
+                    return@synchronized false
                 }
                 val index = messages.indexOfFirst {
                     it.id == messageId && it.status == AiMessageStatus.STREAMING.name
@@ -1100,6 +1354,9 @@ class AiChatRunManagerTest {
                         partsJson = AiMessagePartJson.encode(parts),
                         thinkingDuration = thinkingDuration
                     )
+                    true
+                } else {
+                    false
                 }
             }
         }

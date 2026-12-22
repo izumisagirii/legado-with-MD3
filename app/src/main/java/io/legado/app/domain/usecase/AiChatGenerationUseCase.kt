@@ -98,6 +98,12 @@ class AiChatGenerationUseCase(
             try {
                 onToolTraceUpdate()
                 currentCoroutineContext().ensureActive()
+            } catch (e: CancellationException) {
+                toolTrace.markNotExecuted(
+                    toolCalls.drop(index).map { it.id },
+                    TOOL_CANCELED_BEFORE_EXECUTION
+                )
+                throw e
             } catch (e: Exception) {
                 toolTrace.markNotExecuted(
                     toolCalls.drop(index).map { it.id },
@@ -127,6 +133,9 @@ class AiChatGenerationUseCase(
             try {
                 currentCoroutineContext().ensureActive()
                 onToolTraceUpdate()
+            } catch (e: CancellationException) {
+                toolTrace.markNotExecuted(remainingIds, TOOL_CANCELED_BEFORE_EXECUTION)
+                throw e
             } catch (e: Exception) {
                 toolTrace.markNotExecuted(remainingIds, TOOL_NOT_EXECUTED_AFTER_FAILURE)
                 throw e
@@ -215,33 +224,24 @@ class AiChatGenerationUseCase(
     }
 
     /**
-     * Tool-aware history trimming. Ensures tool_call and tool_result pairs
-     * are never split — if a tool_result would be kept without its tool_call,
-     * the message is dropped.
+     * Trimming happens on whole stored prompt messages. Each assistant message
+     * expands its tool calls and tool results together in [toRequestMessages].
      */
     private fun List<AiChatPromptMessage>.trimForRequest(maxMessages: Int): List<AiChatPromptMessage> {
         if (size <= maxMessages) return this
-        val trimmed = takeLast(maxMessages)
-        // Find the first message where all Tool parts with output have their
-        // corresponding ToolCall present in the trimmed set
-        val firstSafe = trimmed.indexOfFirst { msg ->
-            msg.parts.toolParts().filter { it.output.isNotBlank() }.all { tool ->
-                trimmed.any { other ->
-                    other.parts.toolParts().any { it.toolCallId == tool.toolCallId && it.output.isBlank() }
-                }
-            }
-        }
-        return if (firstSafe > 0) trimmed.drop(firstSafe) else trimmed
+        return takeLast(maxMessages)
+    }
+
+    private fun AiMessagePart.Tool.isCompletedForRequest(): Boolean {
+        return output.isNotBlank() || approvalState == AiToolApprovalState.AUTO
     }
 
     private fun AiChatPromptMessage.toRequestMessages(): List<AiMessage> {
-        val tools = parts.toolParts()
-        val toolCalls = tools.filter {
-            it.output.isNotBlank() || it.approvalState == AiToolApprovalState.AUTO
-        }.map {
+        val completedTools = parts.toolParts().filter { it.isCompletedForRequest() }
+        val toolCalls = completedTools.map {
             AiToolCall(id = it.toolCallId, name = it.toolName, arguments = it.input)
         }
-        val toolResults = tools.filter { it.output.isNotBlank() }.map {
+        val toolResults = completedTools.map {
             AiMessage(
                 role = AiMessageRole.TOOL,
                 content = it.output,
@@ -297,6 +297,7 @@ class AiChatGenerationUseCase(
         const val MAX_HISTORY_MESSAGES = 12
         const val MAX_TOOL_OUTPUT_CHARS = 8_000
         const val TOOL_CHECKPOINT_FAILED = "工具执行前保存失败，此工具未执行。"
+        const val TOOL_CANCELED_BEFORE_EXECUTION = "用户已停止本次请求，此工具未执行。"
         const val TOOL_NOT_EXECUTED_AFTER_FAILURE = "前序步骤失败，此工具未执行。"
     }
 }
@@ -316,7 +317,7 @@ class ToolTraceBuilder {
         invalidateCache()
     }
 
-    fun append(event: AiStreamEvent.ToolCallDelta): String {
+    fun append(event: AiStreamEvent.ToolCallDelta) {
         val eventId = event.id?.takeIf { it.isNotBlank() }
         if (eventId != null && event.index != null) {
             indexKeys[event.index] = eventId
@@ -334,7 +335,6 @@ class ToolTraceBuilder {
         event.argumentsDelta?.takeIf { it.isNotEmpty() }?.let { call.arguments.append(it) }
         if (call.rawType.isBlank()) call.rawType = event.rawType
         invalidateCache()
-        return toString()
     }
 
     fun markExecuting(id: String) {
@@ -360,13 +360,12 @@ class ToolTraceBuilder {
         if (changed) invalidateCache()
     }
 
-    fun appendResult(id: String, result: String): String {
+    fun appendResult(id: String, result: String) {
         calls[id]?.let { call ->
             call.result = result
             call.executing = false
         }
         invalidateCache()
-        return toString()
     }
 
     fun pendingToolCalls(): List<AiToolCall> {

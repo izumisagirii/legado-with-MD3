@@ -67,7 +67,7 @@ interface AiChatDao {
         messageId: String,
         partsJson: String,
         thinkingDuration: Int
-    )
+    ): Int
 
     @Query("DELETE FROM ai_chat_messages WHERE id = :messageId AND status = 'STREAMING'")
     suspend fun deleteStreamingMessage(messageId: String)
@@ -103,7 +103,19 @@ interface AiChatDao {
 
     /** Select a specific branch by id */
     @Query("UPDATE ai_chat_messages SET isSelected = 1 WHERE id = :messageId")
-    suspend fun selectBranch(messageId: String)
+    suspend fun markBranchSelected(messageId: String)
+
+    @Transaction
+    suspend fun selectBranch(messageId: String) {
+        val message = getMessage(messageId) ?: return
+        val parentId = message.parentMessageId ?: return
+        getBranches(parentId)
+            .filter { it.id != messageId && it.isSelected }
+            .forEach { sibling ->
+                insertMessage(sibling.copy(isSelected = false))
+            }
+        markBranchSelected(messageId)
+    }
 
     /** Deselect all messages for a conversation */
     @Query("UPDATE ai_chat_messages SET isSelected = 0 WHERE conversationId = :conversationId")
@@ -120,6 +132,41 @@ interface AiChatDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: AiChatMessage)
+
+    @Transaction
+    suspend fun saveCompletedMessage(message: AiChatMessage) {
+        insertMessage(message)
+        touchConversation(message.conversationId, message.createdAt)
+    }
+
+    /**
+     * Inserts or replaces a regenerate result and its branch metadata atomically.
+     * Re-saving the same message id preserves its existing branch index.
+     */
+    @Transaction
+    suspend fun saveRegeneratedMessage(message: AiChatMessage): AiChatMessage {
+        val parentId = message.parentMessageId
+            ?: error("Missing parent message for regenerated message")
+        val existing = getMessage(message.id)
+        val existingBranch = existing?.takeIf {
+            it.status != AiMessageStatus.STREAMING.name &&
+                it.parentMessageId == parentId
+        }
+        val siblings = getBranches(parentId)
+        siblings
+            .filter { it.id != message.id && it.isSelected }
+            .forEach { sibling ->
+                insertMessage(sibling.copy(isSelected = false))
+            }
+        val saved = message.copy(
+            branchIndex = existingBranch?.branchIndex ?: siblings.size,
+            isSelected = true,
+            status = AiMessageStatus.COMPLETED.name
+        )
+        insertMessage(saved)
+        touchConversation(saved.conversationId, saved.createdAt)
+        return saved
+    }
 
     @Query("UPDATE ai_chat_conversations SET title = :title, updatedAt = :updatedAt WHERE id = :conversationId")
     suspend fun updateConversationTitle(conversationId: String, title: String, updatedAt: Long)

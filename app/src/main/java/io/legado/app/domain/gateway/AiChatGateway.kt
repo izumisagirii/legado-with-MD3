@@ -42,7 +42,7 @@ interface AiChatGateway {
         messageId: String,
         parts: List<AiMessagePart>,
         thinkingDuration: Int
-    )
+    ): Boolean
     suspend fun deleteStreamingMessage(messageId: String)
     suspend fun getStreamingMessages(): List<AiChatMessage>
     suspend fun markStreamingMessageInterrupted(

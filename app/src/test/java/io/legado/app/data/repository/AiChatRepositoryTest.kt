@@ -8,6 +8,7 @@ import io.legado.app.domain.model.AiMessagePartJson
 import io.legado.app.domain.model.AiMessageRole
 import io.legado.app.domain.model.AiMessageStatus
 import io.legado.app.domain.model.AiToolApprovalState
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -73,6 +74,50 @@ class AiChatRepositoryTest {
         repository.updateConversationTitle(conversation.id, "Manual")
         repository.updateGeneratedConversationTitle(conversation.id, "Generated Again")
         assertEquals("Manual", repository.getConversation(conversation.id)!!.title)
+    }
+
+    @Test
+    fun `update streaming message reports missing and non streaming drafts`() = runBlocking {
+        val conversation = repository.createConversation()
+        assertFalse(
+            repository.updateStreamingMessage(
+                messageId = "missing",
+                parts = listOf(AiMessagePart.Text("partial")),
+                thinkingDuration = 1
+            )
+        )
+        val user = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question"))
+        )
+        repository.startStreamingMessage(
+            conversationId = conversation.id,
+            messageId = "draft_update",
+            parentMessageId = user.id
+        )
+        assertTrue(
+            repository.updateStreamingMessage(
+                messageId = "draft_update",
+                parts = listOf(AiMessagePart.Text("partial")),
+                thinkingDuration = 2
+            )
+        )
+        assertTrue(
+            repository.markStreamingMessageInterrupted(
+                messageId = "draft_update",
+                parentMessageId = user.id,
+                parts = listOf(AiMessagePart.Text("interrupted")),
+                thinkingDuration = 2
+            )
+        )
+        assertFalse(
+            repository.updateStreamingMessage(
+                messageId = "draft_update",
+                parts = listOf(AiMessagePart.Text("late")),
+                thinkingDuration = 3
+            )
+        )
     }
 
     @Test
@@ -233,6 +278,104 @@ class AiChatRepositoryTest {
 
         val selected = repository.getSelectedMessages(conversation.id)
         assertEquals(setOf(user.id, "draft_int"), selected.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `repeated regenerate save is idempotent and preserves branch index`() = runBlocking {
+        val conversation = repository.createConversation()
+        val user = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question"))
+        )
+        repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("old answer")),
+            parentMessageId = user.id
+        )
+        repository.startStreamingMessage(
+            conversationId = conversation.id,
+            messageId = "draft_retry",
+            parentMessageId = user.id
+        )
+
+        val first = repository.saveRegeneratedMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("first final")),
+            parentMessageId = user.id,
+            thinkingDuration = 1,
+            messageId = "draft_retry"
+        )
+        val second = repository.saveRegeneratedMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("retried final")),
+            parentMessageId = user.id,
+            thinkingDuration = 2,
+            messageId = "draft_retry"
+        )
+
+        assertEquals(1, first.branchIndex)
+        assertEquals(1, second.branchIndex)
+        val branches = repository.getBranches(user.id)
+        assertEquals(listOf(0, 1), branches.map { it.branchIndex })
+        assertEquals(1, branches.count { it.isSelected })
+        assertEquals("draft_retry", branches.single { it.isSelected }.id)
+        assertEquals(2, repository.getBranchCounts(conversation.id)[user.id])
+    }
+
+    @Test
+    fun `branch switching keeps a single selected branch`() = runBlocking {
+        val conversation = repository.createConversation()
+        val user = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question"))
+        )
+        val oldAssistant = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("old answer")),
+            parentMessageId = user.id
+        )
+        repository.startStreamingMessage(
+            conversationId = conversation.id,
+            messageId = "draft_new",
+            parentMessageId = user.id
+        )
+        repository.saveRegeneratedMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("new answer")),
+            parentMessageId = user.id,
+            messageId = "draft_new"
+        )
+
+        repository.selectBranch(oldAssistant.id)
+        assertEquals(
+            listOf(oldAssistant.id),
+            repository.getSelectedMessages(conversation.id)
+                .filter { it.role == AiMessageRole.ASSISTANT }
+                .map { it.id }
+        )
+        repository.selectBranch("draft_new")
+        assertEquals(
+            listOf("draft_new"),
+            repository.getSelectedMessages(conversation.id)
+                .filter { it.role == AiMessageRole.ASSISTANT }
+                .map { it.id }
+        )
+
+        val firstSwitch = async { repository.selectBranch(oldAssistant.id) }
+        val secondSwitch = async { repository.selectBranch("draft_new") }
+        firstSwitch.await()
+        secondSwitch.await()
+        val branches = repository.getBranches(user.id)
+        assertEquals(1, branches.count { it.isSelected })
+        assertEquals(1, repository.getSelectedMessages(conversation.id)
+            .count { it.role == AiMessageRole.ASSISTANT })
     }
 
     @Test

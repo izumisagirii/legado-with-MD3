@@ -58,13 +58,23 @@ class AiChatRunManager(
     private val _notices = MutableStateFlow<Map<String, List<AiChatRunNotice>>>(emptyMap())
     val notices: StateFlow<Map<String, List<AiChatRunNotice>>> = _notices.asStateFlow()
 
+    private val recoveryMutex = Mutex()
+    private var recoveryCompleted = false
     private val recoveryJob: Job = scope.launch {
         try {
-            recoverStreamingMessages()
+            ensureRecovered()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // 下次启动继续尝试恢复遗留草稿
+            // 保留未完成状态，后续请求会重试恢复
+        }
+    }
+
+    private suspend fun ensureRecovered() {
+        recoveryMutex.withLock {
+            if (recoveryCompleted) return
+            recoverStreamingMessages()
+            recoveryCompleted = true
         }
     }
 
@@ -345,7 +355,7 @@ class AiChatRunManager(
         run: ActiveRun,
         progress: AiChatRunExecutor.Progress
     ): PreparedTurn {
-        recoveryJob.join()
+        ensureRecovered()
         aiChatGateway.getConversation(run.conversationId) ?: error("Chat not found")
         val selectedMessages = aiChatGateway.getSelectedMessages(run.conversationId)
         return when (run.kind) {
@@ -860,6 +870,13 @@ class AiChatRunManager(
                 }
                 return@withLock
             }
+            val conflict = synchronized(lock) { run.draftConflict }
+            if (conflict) {
+                if (throwOnFailure) {
+                    throw IllegalStateException("Streaming draft is missing or no longer active")
+                }
+                return@withLock
+            }
             val snapshot = synchronized(lock) {
                 if (!run.draftDirty) {
                     null
@@ -868,7 +885,7 @@ class AiChatRunManager(
                     run.draftParts to run.draftThinkingDuration
                 }
             } ?: return@withLock
-            try {
+            val updated = try {
                 aiChatGateway.updateStreamingMessage(
                     messageId = run.assistantMessageId,
                     parts = snapshot.first,
@@ -880,6 +897,18 @@ class AiChatRunManager(
             } catch (e: Exception) {
                 restoreDraftDirty(run)
                 if (throwOnFailure) throw e
+                return@withLock
+            }
+            if (!updated) {
+                synchronized(lock) {
+                    if (runs[run.conversationId] === run) {
+                        run.draftConflict = true
+                        run.draftDirty = false
+                    }
+                }
+                if (throwOnFailure) {
+                    throw IllegalStateException("Streaming draft is missing or no longer active")
+                }
             }
         }
     }
@@ -950,7 +979,7 @@ class AiChatRunManager(
     }
 
     internal suspend fun awaitRecovery() {
-        recoveryJob.join()
+        ensureRecovered()
     }
 
     private fun launchTitle(
@@ -1120,6 +1149,7 @@ class AiChatRunManager(
         var draftParts: List<AiMessagePart> = emptyList()
         var draftThinkingDuration: Int = 0
         var draftDirty: Boolean = false
+        var draftConflict: Boolean = false
         var pending: PendingContinuation? = null
         var pendingFinalSave: PendingFinalSave? = null
         var cancelIntent: CancelIntent? = null

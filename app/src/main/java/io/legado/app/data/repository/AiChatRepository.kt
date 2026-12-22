@@ -65,8 +65,7 @@ class AiChatRepository(
             thinkingDuration = thinkingDuration,
             status = AiMessageStatus.COMPLETED.name
         ).also {
-            aiChatDao.insertMessage(it)
-            aiChatDao.touchConversation(conversationId, now)
+            aiChatDao.saveCompletedMessage(it)
         }
     }
 
@@ -131,12 +130,12 @@ class AiChatRepository(
         messageId: String,
         parts: List<AiMessagePart>,
         thinkingDuration: Int
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         aiChatDao.updateStreamingMessage(
             messageId = messageId,
             partsJson = AiMessagePartJson.encode(parts),
             thinkingDuration = thinkingDuration
-        )
+        ) == 1
     }
 
     override suspend fun deleteStreamingMessage(messageId: String) = withContext(Dispatchers.IO) {
@@ -170,39 +169,24 @@ class AiChatRepository(
         thinkingDuration: Int,
         messageId: String?
     ): AiChatMessage = withContext(Dispatchers.IO) {
-        val branchCount = aiChatDao.countBranches(parentMessageId)
         val now = System.currentTimeMillis()
-        // Deselect existing branches for this parent
-        val siblings = aiChatDao.getBranches(parentMessageId)
-        siblings.forEach { sibling ->
-            aiChatDao.insertMessage(sibling.copy(isSelected = false))
-        }
-        AiChatMessage(
-            id = messageId ?: newId("message"),
-            conversationId = conversationId,
-            role = role,
-            partsJson = AiMessagePartJson.encode(parts),
-            createdAt = now,
-            branchIndex = branchCount,
-            isSelected = true,
-            parentMessageId = parentMessageId,
-            thinkingDuration = thinkingDuration,
-            status = AiMessageStatus.COMPLETED.name
-        ).also {
-            aiChatDao.insertMessage(it)
-            aiChatDao.touchConversation(conversationId, now)
-        }
+        aiChatDao.saveRegeneratedMessage(
+            AiChatMessage(
+                id = messageId ?: newId("message"),
+                conversationId = conversationId,
+                role = role,
+                partsJson = AiMessagePartJson.encode(parts),
+                createdAt = now,
+                branchIndex = 0,
+                isSelected = true,
+                parentMessageId = parentMessageId,
+                thinkingDuration = thinkingDuration,
+                status = AiMessageStatus.COMPLETED.name
+            )
+        )
     }
 
     override suspend fun selectBranch(messageId: String) = withContext(Dispatchers.IO) {
-        val message = aiChatDao.getMessage(messageId) ?: return@withContext
-        val parentId = message.parentMessageId ?: return@withContext
-        // Deselect siblings
-        val siblings = aiChatDao.getBranches(parentId)
-        siblings.forEach { sibling ->
-            aiChatDao.insertMessage(sibling.copy(isSelected = false))
-        }
-        // Select this branch
         aiChatDao.selectBranch(messageId)
     }
 
