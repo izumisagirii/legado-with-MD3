@@ -81,7 +81,9 @@ fun AiGeneratedMessageContent(
     }
 
     Column(
-        modifier = modifier.animateContentSize()
+        modifier = modifier.then(
+            if (isStreaming) Modifier else Modifier.animateContentSize()
+        )
     ) {
         if (showHeader) {
             AppText(
