@@ -422,7 +422,7 @@ fun AiChatScreen(
                         ChatInputBar(
                             value = draft,
                             horizontalPadding = horizontalPadding,
-                            showStop = state.isRunActive && state.persistenceError == null,
+                            showStop = state.isRunActive && !state.isPersistenceFailed,
                             isLocked = state.isRunActive || state.currentConversationId == null,
                             reasoningLevel = state.reasoningLevel,
                             onValueChange = { draft = it },
@@ -443,7 +443,6 @@ fun AiChatScreen(
                     }
 
                     val pendingConfirmation = state.pendingToolConfirmation
-                    val persistenceError = state.persistenceError
                     var lastConfirmation by remember {
                         mutableStateOf<AiToolConfirmationUi?>(null)
                     }
@@ -488,7 +487,7 @@ fun AiChatScreen(
                                         .background(LegadoTheme.colorScheme.surfaceVariant)
                                 )
                             }
-                            if (pendingConfirmation != null || persistenceError != null) {
+                            if (pendingConfirmation != null) {
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
                         }
@@ -524,17 +523,6 @@ fun AiChatScreen(
                             }
                         }
 
-                        if (persistenceError != null) {
-                            PersistenceFailedCard(
-                                message = persistenceError,
-                                retrying = state.persistenceRetrying,
-                                onRetry = {
-                                    state.activeRunId?.let { runId ->
-                                        onIntent(AiChatIntent.RetryFinalSave(runId))
-                                    }
-                                }
-                            )
-                        }
                     }
                 }
 
@@ -677,49 +665,6 @@ private fun PendingToolConfirmationCard(
                     text = stringResource(R.string.confirm)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun PersistenceFailedCard(
-    message: String,
-    retrying: Boolean,
-    onRetry: () -> Unit
-) {
-    GlassCard(
-        containerColor = LegadoTheme.colorScheme.errorContainer.copy(alpha = 0.92f),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, top = 8.dp, end = 4.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                AppText(
-                    text = stringResource(R.string.ai_chat_save_failed),
-                    style = LegadoTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = LegadoTheme.colorScheme.onErrorContainer
-                )
-                AppText(
-                    text = message,
-                    style = LegadoTheme.typography.bodySmall,
-                    color = LegadoTheme.colorScheme.onErrorContainer,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            SmallPlainButton(
-                onClick = onRetry,
-                enabled = !retrying,
-                text = stringResource(
-                    if (retrying) R.string.ai_chat_save_retrying else R.string.retry
-                ),
-                contentColor = LegadoTheme.colorScheme.onErrorContainer
-            )
         }
     }
 }

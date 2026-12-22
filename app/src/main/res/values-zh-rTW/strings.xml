@@ -2254,8 +2254,6 @@
     <string name="ai_send">傳送</string>
     <string name="ai_chat_input_hint">輸入任何問題…</string>
     <string name="ai_chat_empty">開始對話</string>
-    <string name="ai_chat_save_failed">訊息儲存失敗</string>
-    <string name="ai_chat_save_retrying">正在重試…</string>
     <string name="ai_regenerate">重新生成</string>
     <string name="ai_thinking_mode">思考模式</string>
     <string name="ai_thinking_strength">強度</string>

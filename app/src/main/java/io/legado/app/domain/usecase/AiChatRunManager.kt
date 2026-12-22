@@ -42,6 +42,7 @@ class AiChatRunManager(
 ) {
     internal var nowMillis: () -> Long = System::currentTimeMillis
     internal var draftFlushIntervalMillis: Long = 500L
+    internal var persistenceRetryDelayMillis: Long = 1_000L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val executor = AiChatRunExecutor(generationUseCase) { nowMillis() }
     private val lock = Any()
@@ -141,16 +142,19 @@ class AiChatRunManager(
                 is AiChatRunState.PersistenceFailed -> return
             }
         }
-        watch.second.invokeOnCompletion { finishStoppedRun(watch.first) }
+        val stoppedJob = watch.second
+        stoppedJob.invokeOnCompletion { finishStoppedRun(watch.first, stoppedJob) }
     }
 
-    private fun finishStoppedRun(run: ActiveRun) {
+    private fun finishStoppedRun(run: ActiveRun, completedJob: Job) {
         synchronized(lock) {
             if (runs[run.conversationId] === run &&
                 run.snapshot.state is AiChatRunState.PersistenceFailed
             ) {
-                run.job = null
-                publishLocked()
+                if (run.job === completedJob) {
+                    run.job = null
+                    publishLocked()
+                }
             } else if (runs[run.conversationId] === run) {
                 run.draftJob?.cancel()
                 runs.remove(run.conversationId)
@@ -570,6 +574,7 @@ class AiChatRunManager(
                                 ),
                                 errorMessage = result.errorMessage ?: "Save failed"
                             )
+                            schedulePersistenceRetry(run)
                         }
                     } else {
                         runCatching { aiChatGateway.deleteStreamingMessage(run.assistantMessageId) }
@@ -662,71 +667,65 @@ class AiChatRunManager(
                 thinkingDuration = pending.thinkingDuration
             )
             publishLocked()
+            enqueueNotice(run.conversationId, "消息保存失败，正在自动重试。")
         }
     }
 
-    fun retryFinalSave(conversationId: String, runId: String) {
-        val job = synchronized(lock) {
-            val run = runs[conversationId]?.takeIf { it.runId == runId } ?: return
-            val state = run.snapshot.state as? AiChatRunState.PersistenceFailed ?: return
-            if (state.retrying || run.job != null) return
-            run.snapshot = run.snapshot.copy(state = state.copy(retrying = true))
-            val job = scope.launch(start = CoroutineStart.LAZY) {
-                retryFinalSaveJob(run)
-            }
-            run.job = job
-            publishLocked()
-            job
-        }
-        job.start()
-    }
-
-    private suspend fun retryFinalSaveJob(run: ActiveRun) {
-        val pending = synchronized(lock) { run.pendingFinalSave } ?: return
-        val result = try {
-            persistFinal(
-                run = run,
-                parentMessageId = pending.parentMessageId,
-                parts = pending.parts,
-                thinkingDuration = pending.thinkingDuration
-            )
-        } catch (e: CancellationException) {
-            synchronized(lock) {
-                if (runs[run.conversationId] === run) {
-                    run.job = null
-                    val state = run.snapshot.state
-                    if (state is AiChatRunState.PersistenceFailed) {
-                        run.snapshot = run.snapshot.copy(state = state.copy(retrying = false))
-                    }
-                    publishLocked()
-                }
-            }
-            throw e
-        }
-        if (result.persisted) {
-            val titleCandidate = pending.titleCandidate
-            if (titleCandidate != null && pending.parts.hasMeaningfulContent()) {
-                launchTitle(
-                    run.conversationId,
-                    titleCandidate,
-                    pending.parts.textContent()
+    private fun schedulePersistenceRetry(run: ActiveRun) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var delayMs = persistenceRetryDelayMillis
+            while (isActive) {
+                delay(delayMs)
+                val pending = synchronized(lock) {
+                    if (runs[run.conversationId] !== run) return@launch
+                    if (run.snapshot.state !is AiChatRunState.PersistenceFailed) return@launch
+                    run.pendingFinalSave
+                } ?: return@launch
+                val result = persistFinal(
+                    run = run,
+                    parentMessageId = pending.parentMessageId,
+                    parts = pending.parts,
+                    thinkingDuration = pending.thinkingDuration
                 )
-            }
-            synchronized(lock) {
-                run.pendingFinalSave = null
-            }
-            removeRun(run)
-        } else {
-            val errorMessage = result.errorMessage ?: "Save failed"
-            synchronized(lock) {
-                if (runs[run.conversationId] === run) {
-                    run.job = null
-                    run.snapshot = run.snapshot.copy(
-                        state = AiChatRunState.PersistenceFailed(errorMessage)
-                    )
-                    publishLocked()
+                if (result.persisted) {
+                    val titleCandidate = pending.titleCandidate
+                    if (titleCandidate != null && pending.parts.hasMeaningfulContent()) {
+                        launchTitle(
+                            run.conversationId,
+                            titleCandidate,
+                            pending.parts.textContent()
+                        )
+                    }
+                    synchronized(lock) {
+                        run.pendingFinalSave = null
+                    }
+                    removeRun(run)
+                    return@launch
                 }
+                val errorMessage = result.errorMessage ?: "Save failed"
+                synchronized(lock) {
+                    if (runs[run.conversationId] === run) {
+                        run.snapshot = run.snapshot.copy(
+                            state = AiChatRunState.PersistenceFailed(errorMessage)
+                        )
+                        publishLocked()
+                    }
+                }
+                delayMs = (delayMs * 2).coerceAtMost(MAX_PERSISTENCE_RETRY_DELAY_MS)
             }
+        }
+        val shouldStart = synchronized(lock) {
+            if (runs[run.conversationId] === run) {
+                run.job = job
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
         }
     }
 
@@ -1133,5 +1132,6 @@ class AiChatRunManager(
         const val CANCELED_TOOL_UNKNOWN = "用户已停止本次请求，工具执行状态未知，可能已执行。"
         const val INTERRUPTED_NOTICE =
             "请求失败：生成已中断（应用在系统后台被终止），以上为已保存内容。"
+        const val MAX_PERSISTENCE_RETRY_DELAY_MS = 30_000L
     }
 }

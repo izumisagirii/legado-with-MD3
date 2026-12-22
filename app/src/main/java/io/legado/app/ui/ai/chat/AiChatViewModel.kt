@@ -67,7 +67,6 @@ class AiChatViewModel(
             is AiChatIntent.SelectConversation -> selectConversation(intent.id)
             is AiChatIntent.SendMessage -> sendMessage(intent.content)
             is AiChatIntent.StopGenerating -> stopGenerating(intent.runId)
-            is AiChatIntent.RetryFinalSave -> retryFinalSave(intent.runId)
             is AiChatIntent.ConfirmPendingTool -> confirmPendingTool(intent.runId)
             is AiChatIntent.RejectPendingTool -> rejectPendingTool(intent.runId)
             is AiChatIntent.AcknowledgeNotice -> acknowledgeNotice(intent.noticeId)
@@ -155,8 +154,7 @@ class AiChatViewModel(
                 messages = persistentListOf(),
                 currentConversationId = null,
                 streamingMessage = null,
-                persistenceError = null,
-                persistenceRetrying = false,
+                isPersistenceFailed = false,
                 pendingToolConfirmation = null,
                 pendingNotice = null,
                 isSending = false,
@@ -196,7 +194,6 @@ class AiChatViewModel(
                     if (active == null) {
                         streamingToolTraceCache = null
                     }
-                    val persistenceState = active?.state as? AiChatRunState.PersistenceFailed
                     val visibleMessages = if (active != null) {
                         content.messages.filterNot { it.id == active.assistantMessageId }
                     } else {
@@ -209,8 +206,8 @@ class AiChatViewModel(
                             isRunActive = active != null,
                             activeRunId = active?.runId,
                             streamingMessage = active?.toUiMessage(),
-                            persistenceError = persistenceState?.message,
-                            persistenceRetrying = persistenceState?.retrying == true,
+                            isPersistenceFailed =
+                                active?.state is AiChatRunState.PersistenceFailed,
                             pendingToolConfirmation = active.toPendingConfirmation()
                         )
                     }
@@ -261,15 +258,13 @@ class AiChatViewModel(
         currentConversationId.value = id
         streamingToolTraceCache = null
         val active = runManager.activeRuns.value[id]
-        val persistenceState = active?.state as? AiChatRunState.PersistenceFailed
         val pendingNotice = runManager.notices.value[id]?.firstOrNull()?.toUiNotice()
         _uiState.update { current ->
             current.copy(
                 messages = persistentListOf(),
                 currentConversationId = id,
                 streamingMessage = active?.toUiMessage(),
-                persistenceError = persistenceState?.message,
-                persistenceRetrying = persistenceState?.retrying == true,
+                isPersistenceFailed = active?.state is AiChatRunState.PersistenceFailed,
                 pendingToolConfirmation = active.toPendingConfirmation(),
                 pendingNotice = pendingNotice,
                 isSending = active?.state is AiChatRunState.Running,
@@ -341,11 +336,6 @@ class AiChatViewModel(
     private fun stopGenerating(runId: String) {
         val conversationId = currentConversationId.value ?: return
         runManager.stop(conversationId, runId)
-    }
-
-    private fun retryFinalSave(runId: String) {
-        val conversationId = currentConversationId.value ?: return
-        runManager.retryFinalSave(conversationId, runId)
     }
 
     private fun confirmPendingTool(runId: String) {

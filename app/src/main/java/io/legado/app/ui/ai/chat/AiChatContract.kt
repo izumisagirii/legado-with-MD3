@@ -17,8 +17,7 @@ data class AiChatUiState(
     val isRunActive: Boolean = false,
     val activeRunId: String? = null,
     val streamingMessage: AiChatMessageUi? = null,
-    val persistenceError: String? = null,
-    val persistenceRetrying: Boolean = false,
+    val isPersistenceFailed: Boolean = false,
     val pendingToolConfirmation: AiToolConfirmationUi? = null,
     val pendingNotice: AiChatNoticeUi? = null,
     val readingContext: AiChatReadingContext? = null
@@ -88,7 +87,6 @@ sealed interface AiChatIntent {
     data class SelectConversation(val id: String) : AiChatIntent
     data class SendMessage(val content: String) : AiChatIntent
     data class StopGenerating(val runId: String) : AiChatIntent
-    data class RetryFinalSave(val runId: String) : AiChatIntent
     data class ConfirmPendingTool(val runId: String) : AiChatIntent
     data class RejectPendingTool(val runId: String) : AiChatIntent
     data class AcknowledgeNotice(val noticeId: String) : AiChatIntent

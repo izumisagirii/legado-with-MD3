@@ -714,7 +714,9 @@ class AiChatRunManagerTest {
             updateStreamingFailure = "update failed"
         }
         val text = FakeAiTextGateway(listOf(AiStreamEvent.Content("hello")))
-        val manager = newManager(chat, text, FakeAiToolGateway())
+        val manager = newManager(chat, text, FakeAiToolGateway()).apply {
+            persistenceRetryDelayMillis = 10L
+        }
 
         manager.startNewMessage("chat", "question", AiReasoningLevel.AUTO, null)
         val failed = withTimeout(5_000) {
@@ -733,7 +735,6 @@ class AiChatRunManagerTest {
         chat.saveFailure = null
         chat.markInterruptedFailure = null
         chat.updateStreamingFailure = null
-        manager.retryFinalSave("chat", failed.runId)
         withTimeout(5_000) {
             manager.activeRuns.first { "chat" !in it }
         }

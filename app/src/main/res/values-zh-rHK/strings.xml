@@ -1645,8 +1645,6 @@
     <string name="ai_chapter_summary">章節摘要</string>
     <string name="ai_chat">AI 聊天</string>
     <string name="ai_chat_empty">開始對話</string>
-    <string name="ai_chat_save_failed">訊息儲存失敗</string>
-    <string name="ai_chat_save_retrying">正在重試…</string>
     <string name="ai_chat_input_hint">輸入任何問題…</string>
     <string name="ai_concurrent_requests">並發請求數</string>
     <string name="ai_config">AI 設定</string>
