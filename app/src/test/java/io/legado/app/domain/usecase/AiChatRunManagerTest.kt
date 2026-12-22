@@ -944,6 +944,41 @@ class AiChatRunManagerTest {
     }
 
     @Test
+    fun `single draft recovery failure retries on next recovery`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val user = chat.saveMessage(
+            conversationId = "chat",
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question")),
+            parentMessageId = null,
+            thinkingDuration = 0,
+            messageId = "user_recovery"
+        )
+        chat.startStreamingMessage("chat", "draft_good", user.id)
+        chat.startStreamingMessage("chat", "draft_bad", user.id)
+        chat.markInterruptedFailureMessageId = "draft_bad"
+        val manager = newManager(chat, FakeAiTextGateway(emptyList()), FakeAiToolGateway())
+
+        manager.awaitRecovery()
+
+        assertEquals(
+            AiMessageStatus.INTERRUPTED.name,
+            chat.allMessages.single { it.id == "draft_good" }.status
+        )
+        assertEquals(
+            AiMessageStatus.STREAMING.name,
+            chat.allMessages.single { it.id == "draft_bad" }.status
+        )
+
+        chat.markInterruptedFailureMessageId = null
+        manager.awaitRecovery()
+
+        val recovered = chat.allMessages.single { it.id == "draft_bad" }
+        assertEquals(AiMessageStatus.INTERRUPTED.name, recovered.status)
+        assertTrue(recovered.isSelected)
+    }
+
+    @Test
     fun `recovery failure blocks new request and retries after recovery recovers`() = runBlocking {
         val chat = FakeAiChatGateway().apply {
             getStreamingMessagesFailure = "db unavailable"
@@ -1147,6 +1182,7 @@ class AiChatRunManagerTest {
         var deleteFailure: String? = null
         var saveFailure: String? = null
         var markInterruptedFailure: String? = null
+        var markInterruptedFailureMessageId: String? = null
         var updateStreamingFailure: String? = null
         var updateStreamingFailOnCall: Int? = null
         var updateStreamingZeroRows: Boolean = false
@@ -1376,6 +1412,9 @@ class AiChatRunManagerTest {
             thinkingDuration: Int
         ): Boolean {
             markInterruptedFailure?.let { error(it) }
+            if (markInterruptedFailureMessageId == messageId) {
+                error("mark interrupted failed")
+            }
             return synchronized(this) {
                 val index = messages.indexOfFirst {
                     it.id == messageId && it.status == AiMessageStatus.STREAMING.name

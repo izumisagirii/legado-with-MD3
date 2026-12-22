@@ -73,8 +73,9 @@ class AiChatRunManager(
     private suspend fun ensureRecovered() {
         recoveryMutex.withLock {
             if (recoveryCompleted) return
-            recoverStreamingMessages()
-            recoveryCompleted = true
+            if (recoverStreamingMessages()) {
+                recoveryCompleted = true
+            }
         }
     }
 
@@ -640,6 +641,7 @@ class AiChatRunManager(
         // 转换失败时至少刷新草稿，留给下次启动恢复
         try {
             run.draftMutex.withLock {
+                // 最终保存可独立重建消息，草稿是否仍存在不影响后续自动重试
                 aiChatGateway.updateStreamingMessage(
                     messageId = run.assistantMessageId,
                     parts = parts,
@@ -921,9 +923,10 @@ class AiChatRunManager(
         }
     }
 
-    private suspend fun recoverStreamingMessages(conversationId: String? = null) {
+    private suspend fun recoverStreamingMessages(conversationId: String? = null): Boolean {
         val drafts = aiChatGateway.getStreamingMessages()
             .filter { conversationId == null || it.conversationId == conversationId }
+        var allRecovered = true
         drafts.forEach { draft ->
             try {
                 val parentId = draft.parentMessageId
@@ -940,9 +943,10 @@ class AiChatRunManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // 单条恢复失败时保留 STREAMING 行，下次启动继续尝试
+                allRecovered = false
             }
         }
+        return allRecovered
     }
 
     private fun interruptedParts(message: AiChatMessage): List<AiMessagePart> {

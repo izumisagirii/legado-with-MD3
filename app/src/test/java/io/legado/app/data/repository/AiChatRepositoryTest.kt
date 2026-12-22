@@ -379,6 +379,76 @@ class AiChatRepositoryTest {
     }
 
     @Test
+    fun `branch selection rejects streaming draft`() = runBlocking {
+        val conversation = repository.createConversation()
+        val user = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question")),
+            parentMessageId = null,
+            thinkingDuration = 0,
+            messageId = null
+        )
+        repository.startStreamingMessage(
+            conversationId = conversation.id,
+            messageId = "draft_select",
+            parentMessageId = user.id
+        )
+
+        repository.selectBranch("draft_select")
+
+        assertFalse(database.aiChatDao.getMessage("draft_select")!!.isSelected)
+    }
+
+    @Test
+    fun `regenerated branch uses next index after existing maximum`() = runBlocking {
+        val conversation = repository.createConversation()
+        val user = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.USER,
+            parts = listOf(AiMessagePart.Text("question")),
+            parentMessageId = null,
+            thinkingDuration = 0,
+            messageId = null
+        )
+        repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("old answer")),
+            parentMessageId = user.id,
+            thinkingDuration = 0,
+            messageId = null
+        )
+        val gap = repository.saveMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("gap answer")),
+            parentMessageId = user.id,
+            thinkingDuration = 0,
+            messageId = "gap_branch"
+        )
+        database.aiChatDao.insertMessage(
+            database.aiChatDao.getMessage(gap.id)!!.copy(branchIndex = 3, isSelected = false)
+        )
+        repository.startStreamingMessage(
+            conversationId = conversation.id,
+            messageId = "draft_gap",
+            parentMessageId = user.id
+        )
+
+        val saved = repository.saveRegeneratedMessage(
+            conversationId = conversation.id,
+            role = AiMessageRole.ASSISTANT,
+            parts = listOf(AiMessagePart.Text("new answer")),
+            parentMessageId = user.id,
+            thinkingDuration = 0,
+            messageId = "draft_gap"
+        )
+
+        assertEquals(4, saved.branchIndex)
+    }
+
+    @Test
     fun `deleting conversation removes streaming draft`() = runBlocking {
         val conversation = repository.createConversation()
         val user = repository.saveMessage(

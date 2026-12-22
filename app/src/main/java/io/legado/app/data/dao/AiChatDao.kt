@@ -82,14 +82,12 @@ interface AiChatDao {
         val message = getMessage(messageId) ?: return false
         if (message.status != AiMessageStatus.STREAMING.name) return false
         val siblings = getBranches(parentMessageId)
-        siblings.filter { it.isSelected }.forEach { sibling ->
-            insertMessage(sibling.copy(isSelected = false))
-        }
+        deselectOtherSelectedBranches(parentMessageId, messageId)
         insertMessage(
             message.copy(
                 partsJson = partsJson,
                 thinkingDuration = thinkingDuration,
-                branchIndex = siblings.size,
+                branchIndex = (siblings.maxOfOrNull { it.branchIndex } ?: -1) + 1,
                 isSelected = true,
                 status = AiMessageStatus.INTERRUPTED.name
             )
@@ -102,18 +100,33 @@ interface AiChatDao {
     suspend fun deselectAssistantAfter(conversationId: String, afterTimestamp: Long)
 
     /** Select a specific branch by id */
-    @Query("UPDATE ai_chat_messages SET isSelected = 1 WHERE id = :messageId")
+    @Query(
+        """
+        UPDATE ai_chat_messages
+        SET isSelected = 1
+        WHERE id = :messageId AND status != 'STREAMING'
+        """
+    )
     suspend fun markBranchSelected(messageId: String)
+
+    @Query(
+        """
+        UPDATE ai_chat_messages
+        SET isSelected = 0
+        WHERE parentMessageId = :parentMessageId
+          AND isSelected = 1
+          AND id != :keepMessageId
+          AND status != 'STREAMING'
+        """
+    )
+    suspend fun deselectOtherSelectedBranches(parentMessageId: String, keepMessageId: String)
 
     @Transaction
     suspend fun selectBranch(messageId: String) {
         val message = getMessage(messageId) ?: return
+        if (message.status == AiMessageStatus.STREAMING.name) return
         val parentId = message.parentMessageId ?: return
-        getBranches(parentId)
-            .filter { it.id != messageId && it.isSelected }
-            .forEach { sibling ->
-                insertMessage(sibling.copy(isSelected = false))
-            }
+        deselectOtherSelectedBranches(parentId, messageId)
         markBranchSelected(messageId)
     }
 
@@ -153,13 +166,10 @@ interface AiChatDao {
                 it.parentMessageId == parentId
         }
         val siblings = getBranches(parentId)
-        siblings
-            .filter { it.id != message.id && it.isSelected }
-            .forEach { sibling ->
-                insertMessage(sibling.copy(isSelected = false))
-            }
+        deselectOtherSelectedBranches(parentId, message.id)
         val saved = message.copy(
-            branchIndex = existingBranch?.branchIndex ?: siblings.size,
+            branchIndex = existingBranch?.branchIndex
+                ?: ((siblings.maxOfOrNull { it.branchIndex } ?: -1) + 1),
             isSelected = true,
             status = AiMessageStatus.COMPLETED.name
         )
