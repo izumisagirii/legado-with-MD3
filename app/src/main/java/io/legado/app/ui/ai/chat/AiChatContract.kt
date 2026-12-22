@@ -23,6 +23,13 @@ data class AiChatUiState(
 )
 
 @Stable
+enum class AiChatConversationActivity {
+    Idle,
+    Generating,
+    AwaitingConfirmation
+}
+
+@Stable
 data class AiChatConversationUi(
     val id: String,
     val title: String,
@@ -30,7 +37,7 @@ data class AiChatConversationUi(
     val isSelected: Boolean,
     val providerName: String = "",
     val modelName: String = "",
-    val isReplying: Boolean = false
+    val activity: AiChatConversationActivity = AiChatConversationActivity.Idle
 )
 
 @Stable

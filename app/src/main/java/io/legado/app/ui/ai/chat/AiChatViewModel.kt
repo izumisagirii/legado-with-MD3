@@ -90,31 +90,30 @@ class AiChatViewModel(
                 conversations.filterNot { it.id in deleting }
             }
                 .onEach(::ensureValidConversationSelection)
-            val replyingIds = runManager.activeRuns
-                .map { runs ->
-                    runs.values
-                        .filter { it.state is AiChatRunState.Running }
-                        .map { it.conversationId }
-                        .toSet()
-                }
-                .distinctUntilChanged()
-            combine(conversationFlow, replyingIds) { conversations, ids ->
-                conversations to ids
-            }.collect { (conversations, replyingIds) ->
+            combine(conversationFlow, runManager.activeRuns) { conversations, runs ->
+                conversations to runs
+            }.collect { (conversations, runs) ->
                 val selectedId = currentConversationId.value
                 _uiState.update { current ->
                     val previousConversations = current.conversations.associateBy { it.id }
                     current.copy(
-                        conversations = conversations.map {
-                            val previous = previousConversations[it.id]
+                        conversations = conversations.map { conversation ->
+                            val previous = previousConversations[conversation.id]
+                            val activity = when (runs[conversation.id]?.state) {
+                                null -> AiChatConversationActivity.Idle
+                                is AiChatRunState.Running ->
+                                    AiChatConversationActivity.Generating
+                                is AiChatRunState.AwaitingToolConfirmation ->
+                                    AiChatConversationActivity.AwaitingConfirmation
+                            }
                             AiChatConversationUi(
-                                id = it.id,
-                                title = it.title,
-                                updatedAt = it.updatedAt,
-                                isSelected = it.id == selectedId,
+                                id = conversation.id,
+                                title = conversation.title,
+                                updatedAt = conversation.updatedAt,
+                                isSelected = conversation.id == selectedId,
                                 providerName = previous?.providerName.orEmpty(),
                                 modelName = previous?.modelName.orEmpty(),
-                                isReplying = it.id in replyingIds
+                                activity = activity
                             )
                         }.toImmutableList()
                     )

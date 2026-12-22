@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -787,12 +788,25 @@ private fun RecentChatsDrawer(
                                 modifier = Modifier.size(16.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (conversation.isReplying) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        color = LegadoTheme.colorScheme.primary,
-                                        strokeWidth = 2.dp
-                                    )
+                                when (conversation.activity) {
+                                    AiChatConversationActivity.Generating -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            color = LegadoTheme.colorScheme.primary,
+                                            strokeWidth = 2.dp
+                                        )
+                                    }
+                                    AiChatConversationActivity.AwaitingConfirmation -> {
+                                        Icon(
+                                            imageVector = Icons.Outlined.HourglassEmpty,
+                                            contentDescription = stringResource(
+                                                R.string.ai_awaiting_confirmation
+                                            ),
+                                            tint = LegadoTheme.colorScheme.tertiary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    AiChatConversationActivity.Idle -> Unit
                                 }
                             }
                         }
