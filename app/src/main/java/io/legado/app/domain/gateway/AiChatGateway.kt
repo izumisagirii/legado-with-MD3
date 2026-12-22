@@ -28,6 +28,24 @@ interface AiChatGateway {
         thinkingDuration: Int = 0,
         messageId: String? = null
     ): AiChatMessage
+    suspend fun startStreamingMessage(
+        conversationId: String,
+        messageId: String,
+        parentMessageId: String
+    )
+    suspend fun updateStreamingMessage(
+        messageId: String,
+        parts: List<AiMessagePart>,
+        thinkingDuration: Int
+    )
+    suspend fun deleteStreamingMessage(messageId: String)
+    suspend fun getStreamingMessages(): List<AiChatMessage>
+    suspend fun markStreamingMessageInterrupted(
+        messageId: String,
+        parentMessageId: String,
+        parts: List<AiMessagePart>,
+        thinkingDuration: Int
+    )
     suspend fun selectBranch(messageId: String)
     suspend fun getBranches(parentMessageId: String): List<AiChatMessage>
     suspend fun getBranchCounts(conversationId: String): Map<String, Int>

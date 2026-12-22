@@ -138,7 +138,7 @@ val appDb by lazy {
 }
 
 @Database(
-    version = 137,
+    version = 138,
     exportSchema = true,
     entities = [Book::class, BookSeries::class, BookGroup::class, BookSource::class, BookChapter::class,
         ReplaceRule::class, SearchBook::class, SearchKeyword::class, Cookie::class,
@@ -294,6 +294,8 @@ val appDb by lazy {
         // 新增 book_series 表：折叠收纳系列的独立封面（系列归属仍在 books.seriesId）。
         // 纯建表，AutoMigration 可以处理。
         AutoMigration(from = 136, to = 137),
+        // ai_chat_messages 新增 status 列：流式草稿状态，老消息默认 COMPLETED。
+        AutoMigration(from = 137, to = 138),
     ]
 )
 abstract class AppDatabase : RoomDatabase() {

@@ -22,12 +22,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.uuid.Uuid
@@ -37,6 +41,7 @@ class AiChatRunManager(
     private val generationUseCase: AiChatGenerationUseCase
 ) {
     internal var nowMillis: () -> Long = System::currentTimeMillis
+    internal var draftFlushIntervalMillis: Long = 500L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val executor = AiChatRunExecutor(generationUseCase) { nowMillis() }
     private val lock = Any()
@@ -51,6 +56,16 @@ class AiChatRunManager(
 
     private val _notices = MutableStateFlow<Map<String, List<AiChatRunNotice>>>(emptyMap())
     val notices: StateFlow<Map<String, List<AiChatRunNotice>>> = _notices.asStateFlow()
+
+    private val recoveryJob: Job = scope.launch {
+        try {
+            recoverStreamingMessages()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 下次启动继续尝试恢复遗留草稿
+        }
+    }
 
     fun startNewMessage(
         conversationId: String,
@@ -133,6 +148,7 @@ class AiChatRunManager(
         pending: PendingContinuation?
     ) {
         if (pending == null) {
+            runCatching { aiChatGateway.deleteStreamingMessage(run.assistantMessageId) }
             removeRun(run)
             return
         }
@@ -185,11 +201,13 @@ class AiChatRunManager(
             if (run != null) {
                 run.cancelIntent = CancelIntent.DELETE
                 run.job?.cancel()
+                run.draftJob?.cancel()
                 publishLocked()
             }
             run?.job
         }
         scope.launch {
+            recoveryJob.join()
             job?.join()
             try {
                 aiChatGateway.deleteConversation(conversationId)
@@ -228,6 +246,19 @@ class AiChatRunManager(
         try {
             val turn = prepareTurn(run, progress)
             titleCandidate = turn.titleCandidate
+            aiChatGateway.startStreamingMessage(
+                conversationId = run.conversationId,
+                messageId = run.assistantMessageId,
+                parentMessageId = turn.parentMessageId
+            )
+            val draftJob = startDraftSampler(run)
+            synchronized(lock) {
+                if (runs[run.conversationId] === run) {
+                    run.draftJob = draftJob
+                } else {
+                    draftJob.cancel()
+                }
+            }
             val pending = try {
                 executor.runInitial(
                     conversationId = run.conversationId,
@@ -292,6 +323,7 @@ class AiChatRunManager(
         run: ActiveRun,
         progress: AiChatRunExecutor.Progress
     ): PreparedTurn {
+        recoveryJob.join()
         aiChatGateway.getConversation(run.conversationId) ?: error("Chat not found")
         val selectedMessages = aiChatGateway.getSelectedMessages(run.conversationId)
         return when (run.kind) {
@@ -401,13 +433,13 @@ class AiChatRunManager(
         )
     }
 
-    private fun pauseForConfirmation(
+    private suspend fun pauseForConfirmation(
         run: ActiveRun,
         progress: AiChatRunExecutor.Progress,
         pending: PendingToolRun
     ): Boolean {
         val parts = partsOf(progress)
-        return synchronized(lock) {
+        val paused = synchronized(lock) {
             if (runs[run.conversationId] !== run || run.cancelIntent != null) {
                 return@synchronized false
             }
@@ -424,9 +456,16 @@ class AiChatRunManager(
                 parts = parts,
                 thinkingDuration = progress.thinkingDuration
             )
+            run.draftParts = parts
+            run.draftThinkingDuration = progress.thinkingDuration
+            run.draftDirty = true
             publishLocked()
             true
         }
+        if (paused) {
+            flushDraftIfDirty(run)
+        }
+        return paused
     }
 
     private fun publishProgress(run: ActiveRun, progress: AiChatRunExecutor.Progress) {
@@ -438,6 +477,9 @@ class AiChatRunManager(
                 parts = parts,
                 thinkingDuration = duration
             )
+            run.draftParts = parts
+            run.draftThinkingDuration = duration
+            run.draftDirty = true
             publishLocked()
         }
     }
@@ -451,8 +493,11 @@ class AiChatRunManager(
     ) {
         withContext(NonCancellable) {
             try {
+                synchronized(lock) { run.draftJob?.cancel() }
                 val cancelIntent = synchronized(lock) { run.cancelIntent }
-                if (cancelIntent != CancelIntent.DELETE) {
+                if (cancelIntent == CancelIntent.DELETE) {
+                    runCatching { aiChatGateway.deleteStreamingMessage(run.assistantMessageId) }
+                } else {
                     val effectiveEnd = if (cancelIntent == CancelIntent.STOP) {
                         RunEnd.CANCELED
                     } else {
@@ -461,8 +506,18 @@ class AiChatRunManager(
                     val parts = resolveParts(progress, effectiveEnd, rejectedParts)
                     val parentId = progress.parentMessageId
                     if (parentId != null && parts != null) {
-                        runCatching {
+                        val saved = runCatching {
                             saveAssistant(run, parentId, parts, progress.thinkingDuration)
+                        }.isSuccess
+                        if (!saved) {
+                            // 保留并刷新 STREAMING 草稿，下次启动恢复，不静默丢失内容
+                            runCatching {
+                                aiChatGateway.updateStreamingMessage(
+                                    messageId = run.assistantMessageId,
+                                    parts = parts,
+                                    thinkingDuration = progress.thinkingDuration
+                                )
+                            }
                         }
                         if (titleCandidate != null && progress.fullText.isNotBlank()) {
                             launchTitle(
@@ -471,6 +526,8 @@ class AiChatRunManager(
                                 progress.fullText.toString()
                             )
                         }
+                    } else {
+                        runCatching { aiChatGateway.deleteStreamingMessage(run.assistantMessageId) }
                     }
                 }
             } finally {
@@ -556,6 +613,100 @@ class AiChatRunManager(
         }
     }
 
+    private fun startDraftSampler(run: ActiveRun): Job = scope.launch {
+        while (isActive) {
+            delay(draftFlushIntervalMillis)
+            flushDraftIfDirty(run)
+        }
+    }
+
+    private suspend fun flushDraftIfDirty(run: ActiveRun) {
+        run.draftMutex.withLock {
+            val snapshot = synchronized(lock) {
+                if (!run.draftDirty || runs[run.conversationId] !== run) {
+                    null
+                } else {
+                    run.draftDirty = false
+                    run.draftParts to run.draftThinkingDuration
+                }
+            } ?: return@withLock
+            try {
+                aiChatGateway.updateStreamingMessage(
+                    messageId = run.assistantMessageId,
+                    parts = snapshot.first,
+                    thinkingDuration = snapshot.second
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                synchronized(lock) {
+                    if (runs[run.conversationId] === run) {
+                        run.draftDirty = true
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun recoverStreamingMessages() {
+        val drafts = aiChatGateway.getStreamingMessages()
+        drafts.forEach { draft ->
+            try {
+                val parentId = draft.parentMessageId
+                if (parentId == null || aiChatGateway.getConversation(draft.conversationId) == null) {
+                    aiChatGateway.deleteStreamingMessage(draft.id)
+                } else {
+                    aiChatGateway.markStreamingMessageInterrupted(
+                        messageId = draft.id,
+                        parentMessageId = parentId,
+                        parts = interruptedParts(draft),
+                        thinkingDuration = draft.thinkingDuration
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 单条恢复失败时保留 STREAMING 行，下次启动继续尝试
+            }
+        }
+    }
+
+    private fun interruptedParts(message: AiChatMessage): List<AiMessagePart> {
+        val normalized = AiMessagePartJson.decode(message.partsJson).map { part ->
+            if (part is AiMessagePart.Tool && part.approvalState == AiToolApprovalState.PENDING) {
+                part.copy(
+                    output = INTERRUPTED_TOOL_OUTPUT,
+                    approvalState = AiToolApprovalState.DENIED
+                )
+            } else {
+                part
+            }
+        }
+        return appendInterruptionNotice(normalized, INTERRUPTED_NOTICE)
+    }
+
+    private fun appendInterruptionNotice(
+        parts: List<AiMessagePart>,
+        notice: String
+    ): List<AiMessagePart> {
+        val textIndex = parts.indexOfLast { it is AiMessagePart.Text }
+        if (textIndex < 0) {
+            return parts + AiMessagePart.Text(notice)
+        }
+        return parts.mapIndexed { index, part ->
+            if (index == textIndex) {
+                val text = (part as AiMessagePart.Text).text
+                AiMessagePart.Text(if (text.isBlank()) notice else "$text\n\n$notice")
+            } else {
+                part
+            }
+        }
+    }
+
+    internal suspend fun awaitRecovery() {
+        recoveryJob.join()
+    }
+
     private fun launchTitle(
         conversationId: String,
         candidate: TitleCandidate,
@@ -590,6 +741,7 @@ class AiChatRunManager(
 
     private fun removeRun(run: ActiveRun) {
         synchronized(lock) {
+            run.draftJob?.cancel()
             if (runs[run.conversationId] === run) {
                 runs.remove(run.conversationId)
                 publishLocked()
@@ -704,7 +856,18 @@ class AiChatRunManager(
             startedAt = startedAt
         )
         var job: Job? = null
+        var draftJob: Job? = null
+        val draftMutex = Mutex()
+        var draftParts: List<AiMessagePart> = emptyList()
+        var draftThinkingDuration: Int = 0
+        var draftDirty: Boolean = false
         var pending: PendingContinuation? = null
         var cancelIntent: CancelIntent? = null
+    }
+
+    private companion object {
+        const val INTERRUPTED_TOOL_OUTPUT = "生成已中断，此工具调用未执行。"
+        const val INTERRUPTED_NOTICE =
+            "请求失败：生成已中断（应用在系统后台被终止），以上为已保存内容。"
     }
 }

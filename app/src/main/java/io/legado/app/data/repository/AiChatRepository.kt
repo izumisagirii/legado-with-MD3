@@ -6,6 +6,8 @@ import io.legado.app.data.entities.AiChatMessage
 import io.legado.app.domain.gateway.AiChatGateway
 import io.legado.app.domain.model.AiMessagePart
 import io.legado.app.domain.model.AiMessagePartJson
+import io.legado.app.domain.model.AiMessageRole
+import io.legado.app.domain.model.AiMessageStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -60,11 +62,70 @@ class AiChatRepository(
             branchIndex = 0,
             isSelected = true,
             parentMessageId = parentMessageId,
-            thinkingDuration = thinkingDuration
+            thinkingDuration = thinkingDuration,
+            status = AiMessageStatus.COMPLETED.name
         ).also {
             aiChatDao.insertMessage(it)
             aiChatDao.touchConversation(conversationId, now)
         }
+    }
+
+    override suspend fun startStreamingMessage(
+        conversationId: String,
+        messageId: String,
+        parentMessageId: String
+    ) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val branchIndex = aiChatDao.countBranches(parentMessageId)
+        aiChatDao.insertMessage(
+            AiChatMessage(
+                id = messageId,
+                conversationId = conversationId,
+                role = AiMessageRole.ASSISTANT,
+                partsJson = AiMessagePartJson.encode(emptyList()),
+                createdAt = now,
+                branchIndex = branchIndex,
+                isSelected = false,
+                parentMessageId = parentMessageId,
+                thinkingDuration = 0,
+                status = AiMessageStatus.STREAMING.name
+            )
+        )
+    }
+
+    override suspend fun updateStreamingMessage(
+        messageId: String,
+        parts: List<AiMessagePart>,
+        thinkingDuration: Int
+    ) = withContext(Dispatchers.IO) {
+        aiChatDao.updateStreamingMessage(
+            messageId = messageId,
+            partsJson = AiMessagePartJson.encode(parts),
+            thinkingDuration = thinkingDuration
+        )
+    }
+
+    override suspend fun deleteStreamingMessage(messageId: String) = withContext(Dispatchers.IO) {
+        aiChatDao.deleteStreamingMessage(messageId)
+    }
+
+    override suspend fun getStreamingMessages(): List<AiChatMessage> =
+        withContext(Dispatchers.IO) {
+            aiChatDao.getStreamingMessages()
+        }
+
+    override suspend fun markStreamingMessageInterrupted(
+        messageId: String,
+        parentMessageId: String,
+        parts: List<AiMessagePart>,
+        thinkingDuration: Int
+    ) = withContext(Dispatchers.IO) {
+        aiChatDao.markStreamingMessageInterrupted(
+            messageId = messageId,
+            parentMessageId = parentMessageId,
+            partsJson = AiMessagePartJson.encode(parts),
+            thinkingDuration = thinkingDuration
+        )
     }
 
     override suspend fun saveRegeneratedMessage(
@@ -91,7 +152,8 @@ class AiChatRepository(
             branchIndex = branchCount,
             isSelected = true,
             parentMessageId = parentMessageId,
-            thinkingDuration = thinkingDuration
+            thinkingDuration = thinkingDuration,
+            status = AiMessageStatus.COMPLETED.name
         ).also {
             aiChatDao.insertMessage(it)
             aiChatDao.touchConversation(conversationId, now)

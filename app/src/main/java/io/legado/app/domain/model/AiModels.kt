@@ -83,6 +83,12 @@ object AiMessageRole {
     const val TOOL = "tool"
 }
 
+enum class AiMessageStatus {
+    STREAMING,
+    COMPLETED,
+    INTERRUPTED
+}
+
 object AiProviderPresets {
     val items = listOf(
         AiProviderPreset("openai_images", "OpenAI Images", AiProtocol.OPENAI_IMAGES,

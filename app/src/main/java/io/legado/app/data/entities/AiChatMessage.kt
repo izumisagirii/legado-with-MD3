@@ -4,6 +4,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import io.legado.app.domain.model.AiMessageStatus
 
 @Entity(
     tableName = "ai_chat_messages",
@@ -20,5 +21,7 @@ data class AiChatMessage(
     val isSelected: Boolean = true,
     val parentMessageId: String? = null,
     @ColumnInfo(defaultValue = "0")
-    val thinkingDuration: Int = 0
+    val thinkingDuration: Int = 0,
+    @ColumnInfo(defaultValue = "COMPLETED")
+    val status: String = AiMessageStatus.COMPLETED.name
 )

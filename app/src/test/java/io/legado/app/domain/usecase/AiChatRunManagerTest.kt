@@ -19,6 +19,7 @@ import io.legado.app.domain.model.AiGenerationParams
 import io.legado.app.domain.model.AiMessagePart
 import io.legado.app.domain.model.AiMessagePartJson
 import io.legado.app.domain.model.AiMessageRole
+import io.legado.app.domain.model.AiMessageStatus
 import io.legado.app.domain.model.AiModelConfig
 import io.legado.app.domain.model.AiModelDraft
 import io.legado.app.domain.model.AiProfileDraft
@@ -33,6 +34,7 @@ import io.legado.app.domain.model.AiToolCall
 import io.legado.app.domain.model.AiToolDefinition
 import io.legado.app.domain.model.AiToolResult
 import io.legado.app.domain.model.AiChatRunState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -217,6 +219,170 @@ class AiChatRunManagerTest {
         assertTrue(chat.allMessages.none { it.role == AiMessageRole.ASSISTANT })
     }
 
+    @Test
+    fun `streaming draft is hidden while active and replaced by completed message`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val text = FakeAiTextGateway(
+            listOf(AiStreamEvent.Content("hello")),
+            300L
+        )
+        val manager = newManager(chat, text, FakeAiToolGateway()).apply {
+            draftFlushIntervalMillis = 20L
+        }
+
+        manager.startNewMessage("chat", "question", AiReasoningLevel.AUTO, null)
+        val draft = withTimeout(5_000) {
+            var found: AiChatMessage? = null
+            while (found == null) {
+                found = chat.allMessages.firstOrNull {
+                    it.role == AiMessageRole.ASSISTANT &&
+                        it.status == AiMessageStatus.STREAMING.name &&
+                        AiMessagePartJson.decode(it.partsJson).isNotEmpty()
+                }
+                if (found == null) delay(10)
+            }
+            found!!
+        }
+
+        assertTrue(!draft.isSelected)
+        val selectedWhileStreaming = chat.getSelectedMessages("chat")
+        assertTrue(selectedWhileStreaming.any { it.role == AiMessageRole.USER })
+        assertTrue(selectedWhileStreaming.none { it.role == AiMessageRole.ASSISTANT })
+
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        assertEquals(draft.id, assistant.id)
+        assertEquals(AiMessageStatus.COMPLETED.name, assistant.status)
+        assertTrue(assistant.isSelected)
+        assertTrue(chat.streamingMessages().isEmpty())
+    }
+
+    @Test
+    fun `startup recovery marks streaming draft interrupted and keeps partial parts`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        chat.seedMessage(
+            AiChatMessage(
+                id = "user_1",
+                conversationId = "chat",
+                role = AiMessageRole.USER,
+                partsJson = AiMessagePartJson.encode(listOf(AiMessagePart.Text("question"))),
+                createdAt = 1L,
+                isSelected = true
+            )
+        )
+        chat.seedMessage(
+            AiChatMessage(
+                id = "old_assistant",
+                conversationId = "chat",
+                role = AiMessageRole.ASSISTANT,
+                partsJson = AiMessagePartJson.encode(listOf(AiMessagePart.Text("old answer"))),
+                createdAt = 2L,
+                isSelected = true,
+                parentMessageId = "user_1",
+                status = AiMessageStatus.COMPLETED.name
+            )
+        )
+        chat.seedMessage(
+            AiChatMessage(
+                id = "draft_1",
+                conversationId = "chat",
+                role = AiMessageRole.ASSISTANT,
+                partsJson = AiMessagePartJson.encode(
+                    listOf(
+                        AiMessagePart.Text("partial answer"),
+                        AiMessagePart.Reasoning("partial thinking"),
+                        AiMessagePart.Tool(
+                            toolCallId = "call_1",
+                            toolName = "save_memory",
+                            input = "{}",
+                            approvalState = AiToolApprovalState.PENDING
+                        )
+                    )
+                ),
+                createdAt = 3L,
+                isSelected = false,
+                parentMessageId = "user_1",
+                thinkingDuration = 4,
+                status = AiMessageStatus.STREAMING.name
+            )
+        )
+        chat.seedMessage(
+            AiChatMessage(
+                id = "orphan_draft",
+                conversationId = "missing_chat",
+                role = AiMessageRole.ASSISTANT,
+                partsJson = "[]",
+                createdAt = 4L,
+                isSelected = false,
+                parentMessageId = "missing_parent",
+                status = AiMessageStatus.STREAMING.name
+            )
+        )
+        val manager = newManager(chat, FakeAiTextGateway(emptyList()), FakeAiToolGateway())
+
+        manager.awaitRecovery()
+
+        assertTrue(chat.allMessages.none { it.id == "orphan_draft" })
+        val recovered = chat.allMessages.single { it.id == "draft_1" }
+        assertEquals(AiMessageStatus.INTERRUPTED.name, recovered.status)
+        assertTrue(recovered.isSelected)
+        assertEquals(1, recovered.branchIndex)
+        assertEquals(4, recovered.thinkingDuration)
+        assertTrue(chat.allMessages.single { it.id == "old_assistant" }.let { !it.isSelected })
+
+        val parts = AiMessagePartJson.decode(recovered.partsJson)
+        val text = parts.filterIsInstance<AiMessagePart.Text>().joinToString("\n") { it.text }
+        assertTrue(text.contains("partial answer"))
+        assertTrue(text.contains("生成已中断"))
+        assertTrue(parts.filterIsInstance<AiMessagePart.Reasoning>().single().text == "partial thinking")
+        val tool = parts.filterIsInstance<AiMessagePart.Tool>().single()
+        assertEquals(AiToolApprovalState.DENIED, tool.approvalState)
+        assertTrue(tool.output.contains("未执行"))
+        assertTrue(chat.streamingMessages().isEmpty())
+    }
+
+    @Test
+    fun `startup recovery turns empty streaming draft into interruption message`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        chat.seedMessage(
+            AiChatMessage(
+                id = "user_1",
+                conversationId = "chat",
+                role = AiMessageRole.USER,
+                partsJson = AiMessagePartJson.encode(listOf(AiMessagePart.Text("question"))),
+                createdAt = 1L,
+                isSelected = true
+            )
+        )
+        chat.seedMessage(
+            AiChatMessage(
+                id = "empty_draft",
+                conversationId = "chat",
+                role = AiMessageRole.ASSISTANT,
+                partsJson = "[]",
+                createdAt = 2L,
+                isSelected = false,
+                parentMessageId = "user_1",
+                status = AiMessageStatus.STREAMING.name
+            )
+        )
+        val manager = newManager(chat, FakeAiTextGateway(emptyList()), FakeAiToolGateway())
+
+        manager.awaitRecovery()
+
+        val recovered = chat.allMessages.single { it.id == "empty_draft" }
+        assertEquals(AiMessageStatus.INTERRUPTED.name, recovered.status)
+        assertTrue(recovered.isSelected)
+        val text = AiMessagePartJson.decode(recovered.partsJson)
+            .filterIsInstance<AiMessagePart.Text>()
+            .single()
+            .text
+        assertTrue(text.contains("生成已中断"))
+    }
+
     private fun newManager(
         chat: FakeAiChatGateway,
         text: FakeAiTextGateway,
@@ -248,7 +414,8 @@ class AiChatRunManagerTest {
     )
 
     private class FakeAiTextGateway(
-        private val events: List<AiStreamEvent>
+        private val events: List<AiStreamEvent>,
+        private val chunkDelayMillis: Long = 0L
     ) : AiTextGateway {
         val generateCalls = AtomicInteger(0)
 
@@ -258,7 +425,10 @@ class AiChatRunManagerTest {
         }
 
         override fun generateStream(request: AiGenerateRequest): Flow<AiStreamEvent> = flow {
-            events.forEach { emit(it) }
+            events.forEach { event ->
+                emit(event)
+                if (chunkDelayMillis > 0L) delay(chunkDelayMillis)
+            }
         }
 
         override suspend fun fetchModels(provider: AiProviderConfig): Result<List<AiAvailableModel>> =
@@ -307,19 +477,45 @@ class AiChatRunManagerTest {
         override fun observeConversations(): Flow<List<AiChatConversation>> = conversationsFlow
 
         override fun observeMessages(conversationId: String): Flow<List<AiChatMessage>> =
-            flowOf(allMessages.filter { it.conversationId == conversationId })
+            flowOf(
+                allMessages.filter {
+                    it.conversationId == conversationId &&
+                        it.status != AiMessageStatus.STREAMING.name
+                }
+            )
 
         override fun observeSelectedMessages(conversationId: String): Flow<List<AiChatMessage>> =
-            flowOf(allMessages.filter { it.conversationId == conversationId && it.isSelected })
+            flowOf(
+                allMessages.filter {
+                    it.conversationId == conversationId &&
+                        it.isSelected &&
+                        it.status != AiMessageStatus.STREAMING.name
+                }
+            )
 
         override suspend fun getConversation(id: String): AiChatConversation? =
             synchronized(this) { conversations.firstOrNull { it.id == id } }
 
         override suspend fun getSelectedMessages(conversationId: String): List<AiChatMessage> =
             synchronized(this) {
-                messages.filter { it.conversationId == conversationId && it.isSelected }
-                    .sortedBy { it.createdAt }
+                messages.filter {
+                    it.conversationId == conversationId &&
+                        it.isSelected &&
+                        it.status != AiMessageStatus.STREAMING.name
+                }.sortedBy { it.createdAt }
             }
+
+        fun seedMessage(message: AiChatMessage) {
+            synchronized(this) {
+                replaceMessageLocked(message)
+            }
+        }
+
+        override suspend fun getStreamingMessages(): List<AiChatMessage> = streamingMessages()
+
+        fun streamingMessages(): List<AiChatMessage> = synchronized(this) {
+            messages.filter { it.status == AiMessageStatus.STREAMING.name }
+        }
 
         override suspend fun createConversation(title: String): AiChatConversation =
             synchronized(this) {
@@ -350,9 +546,10 @@ class AiChatRunManagerTest {
                 partsJson = AiMessagePartJson.encode(parts),
                 createdAt = nextCreatedAt++,
                 parentMessageId = parentMessageId,
-                thinkingDuration = thinkingDuration
+                thinkingDuration = thinkingDuration,
+                status = AiMessageStatus.COMPLETED.name
             )
-            messages += message
+            replaceMessageLocked(message)
             touchConversationLocked(conversationId, message.createdAt)
             message
         }
@@ -364,21 +561,127 @@ class AiChatRunManagerTest {
             parentMessageId: String,
             thinkingDuration: Int,
             messageId: String?
-        ): AiChatMessage = saveMessage(
-            conversationId = conversationId,
-            role = role,
-            parts = parts,
-            parentMessageId = parentMessageId,
-            thinkingDuration = thinkingDuration,
-            messageId = messageId
-        )
+        ): AiChatMessage = synchronized(this) {
+            val siblings = messages.filter {
+                it.parentMessageId == parentMessageId &&
+                    it.status != AiMessageStatus.STREAMING.name
+            }
+            siblings.forEach { sibling ->
+                replaceMessageLocked(sibling.copy(isSelected = false))
+            }
+            val message = AiChatMessage(
+                id = messageId ?: "message_${nextId++}",
+                conversationId = conversationId,
+                role = role,
+                partsJson = AiMessagePartJson.encode(parts),
+                createdAt = nextCreatedAt++,
+                branchIndex = siblings.size,
+                parentMessageId = parentMessageId,
+                thinkingDuration = thinkingDuration,
+                status = AiMessageStatus.COMPLETED.name
+            )
+            replaceMessageLocked(message)
+            touchConversationLocked(conversationId, message.createdAt)
+            message
+        }
+
+        override suspend fun startStreamingMessage(
+            conversationId: String,
+            messageId: String,
+            parentMessageId: String
+        ) {
+            synchronized(this) {
+                val branchIndex = messages.count {
+                    it.parentMessageId == parentMessageId &&
+                        it.status != AiMessageStatus.STREAMING.name
+                }
+                replaceMessageLocked(
+                    AiChatMessage(
+                        id = messageId,
+                        conversationId = conversationId,
+                        role = AiMessageRole.ASSISTANT,
+                        partsJson = AiMessagePartJson.encode(emptyList()),
+                        createdAt = nextCreatedAt++,
+                        branchIndex = branchIndex,
+                        isSelected = false,
+                        parentMessageId = parentMessageId,
+                        thinkingDuration = 0,
+                        status = AiMessageStatus.STREAMING.name
+                    )
+                )
+            }
+        }
+
+        override suspend fun updateStreamingMessage(
+            messageId: String,
+            parts: List<AiMessagePart>,
+            thinkingDuration: Int
+        ) {
+            synchronized(this) {
+                val index = messages.indexOfFirst {
+                    it.id == messageId && it.status == AiMessageStatus.STREAMING.name
+                }
+                if (index >= 0) {
+                    messages[index] = messages[index].copy(
+                        partsJson = AiMessagePartJson.encode(parts),
+                        thinkingDuration = thinkingDuration
+                    )
+                }
+            }
+        }
+
+        override suspend fun deleteStreamingMessage(messageId: String) {
+            synchronized(this) {
+                messages.removeAll {
+                    it.id == messageId && it.status == AiMessageStatus.STREAMING.name
+                }
+            }
+        }
+
+        override suspend fun markStreamingMessageInterrupted(
+            messageId: String,
+            parentMessageId: String,
+            parts: List<AiMessagePart>,
+            thinkingDuration: Int
+        ) {
+            synchronized(this) {
+                val index = messages.indexOfFirst {
+                    it.id == messageId && it.status == AiMessageStatus.STREAMING.name
+                }
+                if (index < 0) return@synchronized
+                val siblings = messages.filter {
+                    it.parentMessageId == parentMessageId &&
+                        it.status != AiMessageStatus.STREAMING.name
+                }
+                siblings.forEach { sibling ->
+                    replaceMessageLocked(sibling.copy(isSelected = false))
+                }
+                val draftIndex = messages.indexOfFirst { it.id == messageId }
+                messages[draftIndex] = messages[draftIndex].copy(
+                    partsJson = AiMessagePartJson.encode(parts),
+                    thinkingDuration = thinkingDuration,
+                    branchIndex = siblings.size,
+                    isSelected = true,
+                    status = AiMessageStatus.INTERRUPTED.name
+                )
+            }
+        }
 
         override suspend fun selectBranch(messageId: String) = Unit
 
         override suspend fun getBranches(parentMessageId: String): List<AiChatMessage> =
-            allMessages.filter { it.parentMessageId == parentMessageId }
+            allMessages.filter {
+                it.parentMessageId == parentMessageId &&
+                    it.status != AiMessageStatus.STREAMING.name
+            }
 
-        override suspend fun getBranchCounts(conversationId: String): Map<String, Int> = emptyMap()
+        override suspend fun getBranchCounts(conversationId: String): Map<String, Int> = synchronized(this) {
+            messages.filter {
+                it.conversationId == conversationId &&
+                    it.parentMessageId != null &&
+                    it.status != AiMessageStatus.STREAMING.name
+            }.groupingBy { it.parentMessageId!! }.eachCount()
+        }
 
         override suspend fun updateConversationTitle(conversationId: String, title: String) {
             synchronized(this) {
@@ -399,6 +702,15 @@ class AiChatRunManagerTest {
                 conversations.removeAll { it.id == conversationId }
                 messages.removeAll { it.conversationId == conversationId }
                 conversationsFlow.value = conversations.toList()
+            }
+        }
+
+        private fun replaceMessageLocked(message: AiChatMessage) {
+            val index = messages.indexOfFirst { it.id == message.id }
+            if (index >= 0) {
+                messages[index] = message
+            } else {
+                messages += message
             }
         }
 
