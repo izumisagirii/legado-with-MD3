@@ -157,7 +157,12 @@ class AiChatRunManager(
             pending = pending.toolRun,
             thinkingElapsedMs = pending.thinkingElapsedMs
         )
-        settleRun(run, progress, RunEnd.CANCELED)
+        settleRun(
+            run = run,
+            progress = progress,
+            end = RunEnd.CANCELED,
+            titleCandidate = pending.titleCandidate
+        )
     }
 
     fun confirmTool(conversationId: String, runId: String) {
@@ -217,6 +222,7 @@ class AiChatRunManager(
                     }
                 }
             } catch (e: Exception) {
+                runCatching { recoverStreamingMessages(conversationId) }
                 enqueueNotice(conversationId, e.message ?: "Failed to delete chat")
             } finally {
                 synchronized(lock) {
@@ -246,11 +252,6 @@ class AiChatRunManager(
         try {
             val turn = prepareTurn(run, progress)
             titleCandidate = turn.titleCandidate
-            aiChatGateway.startStreamingMessage(
-                conversationId = run.conversationId,
-                messageId = run.assistantMessageId,
-                parentMessageId = turn.parentMessageId
-            )
             val draftJob = startDraftSampler(run)
             synchronized(lock) {
                 if (runs[run.conversationId] === run) {
@@ -265,7 +266,8 @@ class AiChatRunManager(
                     request = turn.request,
                     parentMessageId = turn.parentMessageId,
                     progress = progress,
-                    onProgress = { publishProgress(run, progress) }
+                    onProgress = { publishProgress(run, progress) },
+                    onToolProgress = { publishToolProgress(run, progress) }
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -279,7 +281,7 @@ class AiChatRunManager(
                 return
             }
             currentCoroutineContext().ensureActive()
-            if (!pauseForConfirmation(run, progress, pending)) {
+            if (!pauseForConfirmation(run, progress, pending, titleCandidate)) {
                 settleRun(run, progress, RunEnd.CANCELED, titleCandidate)
             }
         } catch (e: CancellationException) {
@@ -330,10 +332,10 @@ class AiChatRunManager(
             RunKind.SEND -> {
                 val content = run.content ?: error("Missing message")
                 val history = selectedMessages.map { it.toPromptMessage() }
-                val userMessage = aiChatGateway.saveMessage(
+                val userMessage = aiChatGateway.startSendStreamingTurn(
                     conversationId = run.conversationId,
-                    role = AiMessageRole.USER,
-                    parts = listOf(AiMessagePart.Text(content))
+                    userContent = content,
+                    assistantMessageId = run.assistantMessageId
                 )
                 progress.parentMessageId = userMessage.id
                 progress.generateTitle = history.none { it.role == AiMessageRole.ASSISTANT }
@@ -366,6 +368,11 @@ class AiChatRunManager(
                 val history = selectedMessages
                     .filter { it.createdAt < parent.createdAt }
                     .map { it.toPromptMessage() }
+                aiChatGateway.startStreamingMessage(
+                    conversationId = run.conversationId,
+                    messageId = run.assistantMessageId,
+                    parentMessageId = parent.id
+                )
                 val request = generationUseCase.buildRequest(
                     userContent = parentMessage.content,
                     history = history,
@@ -383,6 +390,7 @@ class AiChatRunManager(
     }
 
     private suspend fun runContinuation(run: ActiveRun, pending: PendingContinuation) {
+        val titleCandidate = pending.titleCandidate
         val progress = executor.resumeProgress(
             conversationId = run.conversationId,
             pending = pending.toolRun,
@@ -393,29 +401,30 @@ class AiChatRunManager(
                 executor.runAfterConfirmation(
                     progress = progress,
                     pending = pending.toolRun,
-                    onProgress = { publishProgress(run, progress) }
+                    onProgress = { publishProgress(run, progress) },
+                    onToolProgress = { publishToolProgress(run, progress) }
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val message = e.message?.takeIf { it.isNotBlank() } ?: "AI tool failed"
-                settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED)
+                settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED, titleCandidate)
                 return
             }
             if (nextPending == null) {
-                settleRun(run, progress, RunEnd.COMPLETED)
+                settleRun(run, progress, RunEnd.COMPLETED, titleCandidate)
                 return
             }
             currentCoroutineContext().ensureActive()
-            if (!pauseForConfirmation(run, progress, nextPending)) {
-                settleRun(run, progress, RunEnd.CANCELED)
+            if (!pauseForConfirmation(run, progress, nextPending, titleCandidate)) {
+                settleRun(run, progress, RunEnd.CANCELED, titleCandidate)
             }
         } catch (e: CancellationException) {
-            settleRun(run, progress, RunEnd.CANCELED)
+            settleRun(run, progress, RunEnd.CANCELED, titleCandidate)
             throw e
         } catch (e: Exception) {
             val message = e.message?.takeIf { it.isNotBlank() } ?: "AI tool failed"
-            settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED)
+            settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED, titleCandidate)
         }
     }
 
@@ -429,6 +438,7 @@ class AiChatRunManager(
             run = run,
             progress = progress,
             end = RunEnd.REJECTED,
+            titleCandidate = pending.titleCandidate,
             rejectedParts = executor.buildRejectedParts(pending.toolRun)
         )
     }
@@ -436,7 +446,8 @@ class AiChatRunManager(
     private suspend fun pauseForConfirmation(
         run: ActiveRun,
         progress: AiChatRunExecutor.Progress,
-        pending: PendingToolRun
+        pending: PendingToolRun,
+        titleCandidate: TitleCandidate?
     ): Boolean {
         val parts = partsOf(progress)
         val paused = synchronized(lock) {
@@ -445,7 +456,8 @@ class AiChatRunManager(
             }
             run.pending = PendingContinuation(
                 toolRun = pending,
-                thinkingElapsedMs = progress.thinkingElapsedMs
+                thinkingElapsedMs = progress.thinkingElapsedMs,
+                titleCandidate = titleCandidate
             )
             run.job = null
             run.snapshot = run.snapshot.copy(
@@ -484,6 +496,14 @@ class AiChatRunManager(
         }
     }
 
+    private suspend fun publishToolProgress(
+        run: ActiveRun,
+        progress: AiChatRunExecutor.Progress
+    ) {
+        publishProgress(run, progress)
+        flushDraftIfDirty(run)
+    }
+
     private suspend fun settleRun(
         run: ActiveRun,
         progress: AiChatRunExecutor.Progress,
@@ -495,9 +515,7 @@ class AiChatRunManager(
             try {
                 synchronized(lock) { run.draftJob?.cancel() }
                 val cancelIntent = synchronized(lock) { run.cancelIntent }
-                if (cancelIntent == CancelIntent.DELETE) {
-                    runCatching { aiChatGateway.deleteStreamingMessage(run.assistantMessageId) }
-                } else {
+                if (cancelIntent != CancelIntent.DELETE) {
                     val effectiveEnd = if (cancelIntent == CancelIntent.STOP) {
                         RunEnd.CANCELED
                     } else {
@@ -506,26 +524,46 @@ class AiChatRunManager(
                     val parts = resolveParts(progress, effectiveEnd, rejectedParts)
                     val parentId = progress.parentMessageId
                     if (parentId != null && parts != null) {
-                        val saved = runCatching {
+                        val saveError = runCatching {
                             saveAssistant(run, parentId, parts, progress.thinkingDuration)
-                        }.isSuccess
-                        if (!saved) {
-                            // 保留并刷新 STREAMING 草稿，下次启动恢复，不静默丢失内容
-                            runCatching {
+                        }.exceptionOrNull()
+                        if (saveError != null) {
+                            val markedInterrupted = runCatching {
                                 run.draftMutex.withLock {
-                                    aiChatGateway.updateStreamingMessage(
+                                    aiChatGateway.markStreamingMessageInterrupted(
                                         messageId = run.assistantMessageId,
+                                        parentMessageId = parentId,
                                         parts = parts,
                                         thinkingDuration = progress.thinkingDuration
                                     )
                                 }
+                            }.getOrDefault(false)
+                            if (!markedInterrupted) {
+                                // 转换失败时至少刷新草稿，留给下次启动恢复
+                                runCatching {
+                                    run.draftMutex.withLock {
+                                        aiChatGateway.updateStreamingMessage(
+                                            messageId = run.assistantMessageId,
+                                            parts = parts,
+                                            thinkingDuration = progress.thinkingDuration
+                                        )
+                                    }
+                                }
                             }
+                            enqueueNotice(
+                                run.conversationId,
+                                if (markedInterrupted) {
+                                    "消息保存失败，已保留生成内容。"
+                                } else {
+                                    "消息保存失败，内容将在下次启动时恢复。"
+                                }
+                            )
                         }
-                        if (titleCandidate != null && progress.fullText.isNotBlank()) {
+                        if (titleCandidate != null && parts.hasMeaningfulContent()) {
                             launchTitle(
                                 run.conversationId,
                                 titleCandidate,
-                                progress.fullText.toString()
+                                parts.textContent()
                             )
                         }
                     } else {
@@ -545,28 +583,57 @@ class AiChatRunManager(
     ): List<AiMessagePart>? {
         return when (end) {
             RunEnd.REJECTED -> rejectedParts
-            RunEnd.COMPLETED -> if (progress.fullText.isNotEmpty()) {
-                partsOf(progress)
-            } else {
-                null
-            }
+            RunEnd.COMPLETED -> partsOf(progress).takeIf { it.hasMeaningfulContent() }
             RunEnd.CANCELED -> canceledParts(progress)
             RunEnd.FAILED -> failureParts(progress, "AI chat failed")
             RunEnd.CONTINUATION_FAILED -> failureParts(progress, "AI tool failed")
         }
     }
 
+    private fun List<AiMessagePart>.hasMeaningfulContent(): Boolean {
+        return any { part ->
+            when (part) {
+                is AiMessagePart.Text -> part.text.isNotBlank()
+                is AiMessagePart.Reasoning -> part.text.isNotBlank()
+                is AiMessagePart.Tool -> {
+                    part.output.isNotBlank() ||
+                        part.approvalState == AiToolApprovalState.APPROVED
+                }
+                is AiMessagePart.BookResult -> true
+                else -> false
+            }
+        }
+    }
+
     private fun canceledParts(progress: AiChatRunExecutor.Progress): List<AiMessagePart>? {
-        if (progress.fullText.isEmpty()) return null
-        return partsOf(progress).map { part ->
-            if (part is AiMessagePart.Tool && part.approvalState == AiToolApprovalState.PENDING) {
-                part.copy(
-                    output = "用户已停止本次请求，此工具调用未执行。",
-                    approvalState = AiToolApprovalState.DENIED
+        val parts = partsOf(progress)
+        if (!parts.hasMeaningfulContent()) return null
+        return parts.map { part ->
+            if (part is AiMessagePart.Tool) {
+                normalizeUnfinishedTool(
+                    part = part,
+                    pendingOutput = CANCELED_TOOL_NOT_EXECUTED,
+                    executingOutput = CANCELED_TOOL_UNKNOWN
                 )
             } else {
                 part
             }
+        }
+    }
+
+    private fun normalizeUnfinishedTool(
+        part: AiMessagePart.Tool,
+        pendingOutput: String,
+        executingOutput: String
+    ): AiMessagePart.Tool {
+        if (part.output.isNotBlank()) return part
+        return when (part.approvalState) {
+            AiToolApprovalState.PENDING -> part.copy(
+                output = pendingOutput,
+                approvalState = AiToolApprovalState.DENIED
+            )
+            AiToolApprovalState.APPROVED -> part.copy(output = executingOutput)
+            else -> part
         }
     }
 
@@ -650,8 +717,9 @@ class AiChatRunManager(
         }
     }
 
-    private suspend fun recoverStreamingMessages() {
+    private suspend fun recoverStreamingMessages(conversationId: String? = null) {
         val drafts = aiChatGateway.getStreamingMessages()
+            .filter { conversationId == null || it.conversationId == conversationId }
         drafts.forEach { draft ->
             try {
                 val parentId = draft.parentMessageId
@@ -675,10 +743,11 @@ class AiChatRunManager(
 
     private fun interruptedParts(message: AiChatMessage): List<AiMessagePart> {
         val normalized = AiMessagePartJson.decode(message.partsJson).map { part ->
-            if (part is AiMessagePart.Tool && part.approvalState == AiToolApprovalState.PENDING) {
-                part.copy(
-                    output = INTERRUPTED_TOOL_OUTPUT,
-                    approvalState = AiToolApprovalState.DENIED
+            if (part is AiMessagePart.Tool) {
+                normalizeUnfinishedTool(
+                    part = part,
+                    pendingOutput = INTERRUPTED_TOOL_NOT_EXECUTED,
+                    executingOutput = INTERRUPTED_TOOL_UNKNOWN
                 )
             } else {
                 part
@@ -727,7 +796,7 @@ class AiChatRunManager(
             }
             if (title.isNotBlank()) {
                 runCatching {
-                    aiChatGateway.updateConversationTitle(conversationId, title)
+                    aiChatGateway.updateGeneratedConversationTitle(conversationId, title)
                 }
             }
         }
@@ -834,7 +903,8 @@ class AiChatRunManager(
 
     private data class PendingContinuation(
         val toolRun: PendingToolRun,
-        val thinkingElapsedMs: Long
+        val thinkingElapsedMs: Long,
+        val titleCandidate: TitleCandidate?
     )
 
     private class ActiveRun(
@@ -868,7 +938,10 @@ class AiChatRunManager(
     }
 
     private companion object {
-        const val INTERRUPTED_TOOL_OUTPUT = "生成已中断，此工具调用未执行。"
+        const val INTERRUPTED_TOOL_NOT_EXECUTED = "生成已中断，此工具调用未执行。"
+        const val INTERRUPTED_TOOL_UNKNOWN = "生成已中断，工具执行状态未知，可能已执行。"
+        const val CANCELED_TOOL_NOT_EXECUTED = "用户已停止本次请求，此工具调用未执行。"
+        const val CANCELED_TOOL_UNKNOWN = "用户已停止本次请求，工具执行状态未知，可能已执行。"
         const val INTERRUPTED_NOTICE =
             "请求失败：生成已中断（应用在系统后台被终止），以上为已保存内容。"
     }

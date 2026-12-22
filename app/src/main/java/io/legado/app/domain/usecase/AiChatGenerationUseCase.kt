@@ -88,6 +88,8 @@ class AiChatGenerationUseCase(
         onToolTraceUpdate: suspend () -> Unit
     ): AiGenerateRequest {
         val toolResultMessages = toolCalls.map { toolCall ->
+            toolTrace.markExecuting(toolCall.id)
+            onToolTraceUpdate()
             val result = aiToolGateway.execute(toolCall)
             val truncated = result.content.truncateToolOutput()
             toolTrace.appendResult(result.callId, truncated)
@@ -296,8 +298,17 @@ class ToolTraceBuilder {
         return toString()
     }
 
+    fun markExecuting(id: String): String {
+        calls[id]?.executing = true
+        invalidateCache()
+        return toString()
+    }
+
     fun appendResult(id: String, result: String): String {
-        calls[id]?.result = result
+        calls[id]?.let { call ->
+            call.result = result
+            call.executing = false
+        }
         invalidateCache()
         return toString()
     }
@@ -324,10 +335,10 @@ class ToolTraceBuilder {
                 input = call.arguments.toString().ifBlank { "{}" },
                 output = call.result ?: "",
                 rawType = call.rawType.ifBlank { "tool_call" },
-                approvalState = if (call.result == null) {
-                    AiToolApprovalState.PENDING
-                } else {
-                    AiToolApprovalState.AUTO
+                approvalState = when {
+                    call.result != null -> AiToolApprovalState.AUTO
+                    call.executing -> AiToolApprovalState.APPROVED
+                    else -> AiToolApprovalState.PENDING
                 }
             )
         }
@@ -385,7 +396,8 @@ internal data class ToolCallTrace(
     var rawType: String,
     var name: String = "",
     val arguments: StringBuilder = StringBuilder(),
-    var result: String? = null
+    var result: String? = null,
+    var executing: Boolean = false
 )
 
 data class PendingToolRun(

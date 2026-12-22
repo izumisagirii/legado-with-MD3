@@ -20,6 +20,11 @@ interface AiChatGateway {
         thinkingDuration: Int = 0,
         messageId: String? = null
     ): AiChatMessage
+    suspend fun startSendStreamingTurn(
+        conversationId: String,
+        userContent: String,
+        assistantMessageId: String
+    ): AiChatMessage
     suspend fun saveRegeneratedMessage(
         conversationId: String,
         role: String,
@@ -45,11 +50,12 @@ interface AiChatGateway {
         parentMessageId: String,
         parts: List<AiMessagePart>,
         thinkingDuration: Int
-    )
+    ): Boolean
     suspend fun selectBranch(messageId: String)
     suspend fun getBranches(parentMessageId: String): List<AiChatMessage>
     suspend fun getBranchCounts(conversationId: String): Map<String, Int>
     suspend fun updateConversationTitle(conversationId: String, title: String)
+    suspend fun updateGeneratedConversationTitle(conversationId: String, title: String)
     suspend fun updateReasoningLevel(conversationId: String, reasoningLevel: String)
     suspend fun deleteConversation(conversationId: String)
 }

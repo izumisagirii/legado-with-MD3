@@ -70,6 +70,40 @@ class AiChatRepository(
         }
     }
 
+    override suspend fun startSendStreamingTurn(
+        conversationId: String,
+        userContent: String,
+        assistantMessageId: String
+    ): AiChatMessage = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val userMessage = AiChatMessage(
+            id = newId("message"),
+            conversationId = conversationId,
+            role = AiMessageRole.USER,
+            partsJson = AiMessagePartJson.encode(listOf(AiMessagePart.Text(userContent))),
+            createdAt = now,
+            branchIndex = 0,
+            isSelected = true,
+            parentMessageId = null,
+            thinkingDuration = 0,
+            status = AiMessageStatus.COMPLETED.name
+        )
+        val draftMessage = AiChatMessage(
+            id = assistantMessageId,
+            conversationId = conversationId,
+            role = AiMessageRole.ASSISTANT,
+            partsJson = AiMessagePartJson.encode(emptyList()),
+            createdAt = now + 1L,
+            branchIndex = 0,
+            isSelected = false,
+            parentMessageId = userMessage.id,
+            thinkingDuration = 0,
+            status = AiMessageStatus.STREAMING.name
+        )
+        aiChatDao.insertSendTurn(userMessage, draftMessage)
+        userMessage
+    }
+
     override suspend fun startStreamingMessage(
         conversationId: String,
         messageId: String,
@@ -119,7 +153,7 @@ class AiChatRepository(
         parentMessageId: String,
         parts: List<AiMessagePart>,
         thinkingDuration: Int
-    ) = withContext(Dispatchers.IO) {
+    ): Boolean = withContext(Dispatchers.IO) {
         aiChatDao.markStreamingMessageInterrupted(
             messageId = messageId,
             parentMessageId = parentMessageId,
@@ -186,6 +220,16 @@ class AiChatRepository(
         aiChatDao.updateConversationTitle(conversationId, title, System.currentTimeMillis())
     }
 
+    override suspend fun updateGeneratedConversationTitle(conversationId: String, title: String) =
+        withContext(Dispatchers.IO) {
+            aiChatDao.updateConversationTitleIfDefault(
+                conversationId = conversationId,
+                title = title,
+                updatedAt = System.currentTimeMillis(),
+                defaultTitle = DEFAULT_TITLE
+            )
+        }
+
     override suspend fun updateReasoningLevel(conversationId: String, reasoningLevel: String) =
         withContext(Dispatchers.IO) {
             aiChatDao.updateConversationReasoningLevel(
@@ -196,9 +240,12 @@ class AiChatRepository(
         }
 
     override suspend fun deleteConversation(conversationId: String) = withContext(Dispatchers.IO) {
-        aiChatDao.deleteMessagesByConversation(conversationId)
-        aiChatDao.deleteConversation(conversationId)
+        aiChatDao.deleteConversationWithMessages(conversationId)
     }
 
     private fun newId(prefix: String): String = "${prefix}_${Uuid.random().toString().replace("-", "")}"
+
+    private companion object {
+        const val DEFAULT_TITLE = "New Chat"
+    }
 }

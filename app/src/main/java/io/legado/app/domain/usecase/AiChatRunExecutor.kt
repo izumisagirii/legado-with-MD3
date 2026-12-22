@@ -45,18 +45,20 @@ internal class AiChatRunExecutor(
         request: AiGenerateRequest,
         parentMessageId: String,
         progress: Progress,
-        onProgress: suspend () -> Unit
+        onProgress: suspend () -> Unit,
+        onToolProgress: suspend () -> Unit
     ): PendingToolRun? {
         progress.parentMessageId = parentMessageId
         progress.request = request
         collectStream(request, progress, onProgress)
-        return continueToolRounds(progress, onProgress)
+        return continueToolRounds(progress, onProgress, onToolProgress)
     }
 
     suspend fun runAfterConfirmation(
         progress: Progress,
         pending: PendingToolRun,
-        onProgress: suspend () -> Unit
+        onProgress: suspend () -> Unit,
+        onToolProgress: suspend () -> Unit
     ): PendingToolRun? {
         val request = progress.request ?: error("Missing AI request")
         val followUpRequest = try {
@@ -65,7 +67,7 @@ internal class AiChatRunExecutor(
                 assistantContent = progress.fullText.substring(progress.assistantTextStart),
                 toolTrace = progress.toolTrace,
                 toolCalls = pending.toolCalls,
-                onToolTraceUpdate = onProgress
+                onToolTraceUpdate = onToolProgress
             )
         } catch (e: CancellationException) {
             throw e
@@ -81,7 +83,7 @@ internal class AiChatRunExecutor(
         progress.round = pending.round + 1
         progress.assistantTextStart = progress.fullText.length
         collectStream(followUpRequest, progress, onProgress)
-        return continueToolRounds(progress, onProgress)
+        return continueToolRounds(progress, onProgress, onToolProgress)
     }
 
     fun buildRejectedParts(pending: PendingToolRun): List<AiMessagePart> {
@@ -156,7 +158,8 @@ internal class AiChatRunExecutor(
 
     private suspend fun continueToolRounds(
         progress: Progress,
-        onProgress: suspend () -> Unit
+        onProgress: suspend () -> Unit,
+        onToolProgress: suspend () -> Unit
     ): PendingToolRun? {
         while (true) {
             val toolCalls = progress.toolTrace.pendingToolCalls()
@@ -179,7 +182,7 @@ internal class AiChatRunExecutor(
                 assistantContent = progress.fullText.substring(progress.assistantTextStart),
                 toolTrace = progress.toolTrace,
                 toolCalls = toolCalls,
-                onToolTraceUpdate = onProgress
+                onToolTraceUpdate = onToolProgress
             )
             progress.request = nextRequest
             progress.round += 1

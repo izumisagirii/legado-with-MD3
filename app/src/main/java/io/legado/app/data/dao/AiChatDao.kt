@@ -46,6 +46,16 @@ interface AiChatDao {
     @Query("SELECT * FROM ai_chat_messages WHERE status = 'STREAMING' ORDER BY createdAt ASC")
     suspend fun getStreamingMessages(): List<AiChatMessage>
 
+    @Transaction
+    suspend fun insertSendTurn(
+        userMessage: AiChatMessage,
+        draftMessage: AiChatMessage
+    ) {
+        insertMessage(userMessage)
+        insertMessage(draftMessage)
+        touchConversation(userMessage.conversationId, userMessage.createdAt)
+    }
+
     @Query(
         """
         UPDATE ai_chat_messages
@@ -117,6 +127,20 @@ interface AiChatDao {
     @Query(
         """
         UPDATE ai_chat_conversations
+        SET title = :title, updatedAt = :updatedAt
+        WHERE id = :conversationId AND title = :defaultTitle
+        """
+    )
+    suspend fun updateConversationTitleIfDefault(
+        conversationId: String,
+        title: String,
+        updatedAt: Long,
+        defaultTitle: String
+    )
+
+    @Query(
+        """
+        UPDATE ai_chat_conversations
         SET reasoningLevel = :reasoningLevel, updatedAt = :updatedAt
         WHERE id = :conversationId
         """
@@ -131,4 +155,10 @@ interface AiChatDao {
 
     @Query("DELETE FROM ai_chat_messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesByConversation(conversationId: String)
+
+    @Transaction
+    suspend fun deleteConversationWithMessages(conversationId: String) {
+        deleteMessagesByConversation(conversationId)
+        deleteConversation(conversationId)
+    }
 }

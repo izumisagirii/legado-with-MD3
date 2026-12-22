@@ -43,6 +43,39 @@ class AiChatRepositoryTest {
     }
 
     @Test
+    fun `start send turn atomically creates user message and streaming draft`() = runBlocking {
+        val conversation = repository.createConversation()
+
+        val user = repository.startSendStreamingTurn(
+            conversationId = conversation.id,
+            userContent = "question",
+            assistantMessageId = "draft_send"
+        )
+        val draft = database.aiChatDao.getMessage("draft_send")!!
+
+        assertEquals(AiMessageRole.USER, user.role)
+        assertEquals(AiMessageStatus.COMPLETED.name, user.status)
+        assertEquals(conversation.id, draft.conversationId)
+        assertEquals(AiMessageRole.ASSISTANT, draft.role)
+        assertEquals(AiMessageStatus.STREAMING.name, draft.status)
+        assertFalse(draft.isSelected)
+        assertEquals(user.id, draft.parentMessageId)
+        assertEquals(listOf(user.id), repository.getSelectedMessages(conversation.id).map { it.id })
+        assertEquals(listOf(user.id), repository.observeMessages(conversation.id).first().map { it.id })
+    }
+
+    @Test
+    fun `generated title does not overwrite manual rename`() = runBlocking {
+        val conversation = repository.createConversation()
+        repository.updateGeneratedConversationTitle(conversation.id, "Generated")
+        assertEquals("Generated", repository.getConversation(conversation.id)!!.title)
+
+        repository.updateConversationTitle(conversation.id, "Manual")
+        repository.updateGeneratedConversationTitle(conversation.id, "Generated Again")
+        assertEquals("Manual", repository.getConversation(conversation.id)!!.title)
+    }
+
+    @Test
     fun `streaming draft stays out of selected messages branches and branch counts`() = runBlocking {
         val conversation = repository.createConversation()
         val user = repository.saveMessage(
