@@ -162,6 +162,57 @@ class AiChatRunManagerTest {
         assertTrue(tools.values.none { it.approvalState == AiToolApprovalState.PENDING })
     }
 
+    @Test
+    fun `stopping awaiting confirmation cancels without executing tool`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val text = FakeAiTextGateway(
+            listOf(AiStreamEvent.Content("partial answer"), toolDelta("call_1"))
+        )
+        val tool = FakeAiToolGateway()
+        val manager = newManager(chat, text, tool)
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        val awaiting = withTimeout(5_000) {
+            manager.activeRuns.first { map ->
+                map["chat"]?.state is AiChatRunState.AwaitingToolConfirmation
+            }["chat"]!!
+        }
+        manager.stop("chat", awaiting.runId)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(0, tool.executeCalls.get())
+        val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
+        val content = AiMessagePartJson.decode(assistant.partsJson)
+            .filterIsInstance<AiMessagePart.Text>()
+            .joinToString("\n") { it.text }
+        assertTrue(content.contains("partial answer"))
+        assertTrue(!content.contains("拒绝"))
+    }
+
+    @Test
+    fun `stopping awaiting confirmation without text leaves no assistant message`() = runBlocking {
+        val chat = FakeAiChatGateway()
+        val text = FakeAiTextGateway(listOf(toolDelta("call_1")))
+        val tool = FakeAiToolGateway()
+        val manager = newManager(chat, text, tool)
+
+        manager.startNewMessage("chat", "hello", AiReasoningLevel.AUTO, null)
+        val awaiting = withTimeout(5_000) {
+            manager.activeRuns.first { map ->
+                map["chat"]?.state is AiChatRunState.AwaitingToolConfirmation
+            }["chat"]!!
+        }
+        manager.stop("chat", awaiting.runId)
+        withTimeout(5_000) {
+            manager.activeRuns.first { "chat" !in it }
+        }
+
+        assertEquals(0, tool.executeCalls.get())
+        assertTrue(chat.allMessages.none { it.role == AiMessageRole.ASSISTANT })
+    }
+
     private fun newManager(
         chat: FakeAiChatGateway,
         text: FakeAiTextGateway,
@@ -213,6 +264,8 @@ class AiChatRunManagerTest {
     private class FakeAiToolGateway(
         private val failingIds: Set<String> = emptySet()
     ) : AiToolGateway {
+        val executeCalls = AtomicInteger(0)
+
         override fun availableTools(): List<AiToolDefinition> = listOf(
             AiToolDefinition(
                 name = "save_memory",
@@ -224,6 +277,7 @@ class AiChatRunManagerTest {
         override fun requiresConfirmation(toolName: String): Boolean = toolName == "save_memory"
 
         override suspend fun execute(call: AiToolCall): AiToolResult {
+            executeCalls.incrementAndGet()
             if (call.id in failingIds) error("boom")
             return AiToolResult(call.id, call.name, "ok-result")
         }

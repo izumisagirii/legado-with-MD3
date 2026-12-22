@@ -500,7 +500,7 @@ fun AiChatScreen(
                             }
                             ChatInputBar(
                                 value = draft,
-                                isSending = state.isSending,
+                                showStop = state.isRunActive,
                                 isLocked = state.isRunActive || state.currentConversationId == null,
                                 reasoningLevel = state.reasoningLevel,
                                 onValueChange = { draft = it },
@@ -974,7 +974,7 @@ private fun ReadingContextBar(
 @Composable
 private fun ChatInputBar(
     value: String,
-    isSending: Boolean,
+    showStop: Boolean,
     isLocked: Boolean,
     reasoningLevel: AiReasoningLevel,
     onValueChange: (String) -> Unit,
@@ -1053,7 +1053,7 @@ private fun ChatInputBar(
             )
 
             // Send/Stop button
-            if (isSending) {
+            if (showStop) {
                 MediumTonalButton(
                     onClick = onStop,
                     icon = Icons.Default.Stop,

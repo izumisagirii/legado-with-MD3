@@ -97,17 +97,50 @@ class AiChatRunManager(
 
     fun stop(conversationId: String, runId: String) {
         val watch = synchronized(lock) {
-            val run = runs[conversationId]?.takeIf {
-                it.runId == runId && it.snapshot.state is AiChatRunState.Running
-            } ?: return
-            val job = run.job ?: return
-            if (run.cancelIntent == null) {
-                run.cancelIntent = CancelIntent.STOP
+            val run = runs[conversationId]?.takeIf { it.runId == runId } ?: return
+            when (run.snapshot.state) {
+                is AiChatRunState.Running -> {
+                    val job = run.job ?: return
+                    if (run.cancelIntent == null) {
+                        run.cancelIntent = CancelIntent.STOP
+                    }
+                    job.cancel()
+                    run to job
+                }
+                is AiChatRunState.AwaitingToolConfirmation -> {
+                    val pending = run.pending
+                    run.pending = null
+                    if (run.cancelIntent == null) {
+                        run.cancelIntent = CancelIntent.STOP
+                    }
+                    val job = scope.launch(start = CoroutineStart.LAZY) {
+                        settleStoppedAwaiting(run, pending)
+                    }
+                    run.job = job
+                    run.snapshot = run.snapshot.copy(state = AiChatRunState.Running)
+                    publishLocked()
+                    job.start()
+                    run to job
+                }
             }
-            job.cancel()
-            run to job
         }
         watch.second.invokeOnCompletion { removeRun(watch.first) }
+    }
+
+    private suspend fun settleStoppedAwaiting(
+        run: ActiveRun,
+        pending: PendingContinuation?
+    ) {
+        if (pending == null) {
+            removeRun(run)
+            return
+        }
+        val progress = executor.resumeProgress(
+            conversationId = run.conversationId,
+            pending = pending.toolRun,
+            thinkingElapsedMs = pending.thinkingElapsedMs
+        )
+        settleRun(run, progress, RunEnd.CANCELED)
     }
 
     fun confirmTool(conversationId: String, runId: String) {
