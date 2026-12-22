@@ -12,6 +12,7 @@ import io.legado.app.domain.model.AiMessagePart
 import io.legado.app.domain.model.AiMessagePartJson
 import io.legado.app.domain.model.AiMessageRole
 import io.legado.app.domain.model.AiReasoningLevel
+import io.legado.app.domain.model.AiToolApprovalState
 import io.legado.app.domain.model.textContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -485,14 +486,28 @@ class AiChatRunManager(
     ): List<AiMessagePart>? {
         return when (end) {
             RunEnd.REJECTED -> rejectedParts
-            RunEnd.COMPLETED,
-            RunEnd.CANCELED -> if (progress.fullText.isNotEmpty()) {
+            RunEnd.COMPLETED -> if (progress.fullText.isNotEmpty()) {
                 partsOf(progress)
             } else {
                 null
             }
+            RunEnd.CANCELED -> canceledParts(progress)
             RunEnd.FAILED -> failureParts(progress, "AI chat failed")
             RunEnd.CONTINUATION_FAILED -> failureParts(progress, "AI tool failed")
+        }
+    }
+
+    private fun canceledParts(progress: AiChatRunExecutor.Progress): List<AiMessagePart>? {
+        if (progress.fullText.isEmpty()) return null
+        return partsOf(progress).map { part ->
+            if (part is AiMessagePart.Tool && part.approvalState == AiToolApprovalState.PENDING) {
+                part.copy(
+                    output = "用户已停止本次请求，此工具调用未执行。",
+                    approvalState = AiToolApprovalState.DENIED
+                )
+            } else {
+                part
+            }
         }
     }
 

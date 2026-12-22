@@ -184,11 +184,15 @@ class AiChatRunManagerTest {
 
         assertEquals(0, tool.executeCalls.get())
         val assistant = chat.allMessages.single { it.role == AiMessageRole.ASSISTANT }
-        val content = AiMessagePartJson.decode(assistant.partsJson)
+        val parts = AiMessagePartJson.decode(assistant.partsJson)
+        val content = parts
             .filterIsInstance<AiMessagePart.Text>()
             .joinToString("\n") { it.text }
+        val toolPart = parts.filterIsInstance<AiMessagePart.Tool>().single()
         assertTrue(content.contains("partial answer"))
         assertTrue(!content.contains("拒绝"))
+        assertEquals(AiToolApprovalState.DENIED, toolPart.approvalState)
+        assertTrue(toolPart.output.contains("未执行"))
     }
 
     @Test
