@@ -67,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -106,6 +107,7 @@ import io.legado.app.ui.widget.components.card.NormalCard
 import io.legado.app.ui.widget.components.text.AppText
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
@@ -254,24 +256,18 @@ fun AiChatScreen(
             alwaysDrawBehindBars = true,
             contentWindowInsets = WindowInsets(0)
         ) {
-            // Track whether user is near the bottom
-            val isNearBottom by remember {
-                derivedStateOf {
-                    val info = listState.layoutInfo
-                    val lastVisible = info.visibleItemsInfo.lastOrNull()
-                    lastVisible == null || lastVisible.index >= info.totalItemsCount - 3
-                }
-            }
             val isAtBottom by remember {
-                derivedStateOf {
-                    val info = listState.layoutInfo
-                    val lastVisible = info.visibleItemsInfo.lastOrNull()
-                    lastVisible == null || lastVisible.index >= info.totalItemsCount - 1
-                }
+                derivedStateOf { !listState.canScrollForward }
             }
-
-            // Stick-to-bottom: tracks whether user has scrolled away
-            var shouldStickToBottom by remember { mutableStateOf(true) }
+            val bottomAnchorIndex = state.messages.size +
+                (if (state.streamingMessage != null) 1 else 0) +
+                (if (state.messages.isEmpty() && state.streamingMessage == null) 1 else 0)
+            val latestState by rememberUpdatedState(state)
+            val latestBottomAnchorIndex by rememberUpdatedState(bottomAnchorIndex)
+            // Follow new content only while the user is at the bottom.
+            var followBottom by remember { mutableStateOf(true) }
+            // Distinguish follow/jump scrolling from user-initiated scrolling.
+            var autoScrolling by remember { mutableStateOf(false) }
 
             // Position immediately at the bottom once this conversation is laid out.
             LaunchedEffect(
@@ -286,44 +282,59 @@ fun AiChatScreen(
                 ) {
                     return@LaunchedEffect
                 }
-                val bottomAnchorIndex = state.messages.size +
-                    if (state.streamingMessage != null) 1 else 0
                 snapshotFlow { listState.layoutInfo.totalItemsCount }
                     .first { it > bottomAnchorIndex }
-                listState.scrollToItem(bottomAnchorIndex)
+                autoScrolling = true
+                try {
+                    listState.scrollToItem(bottomAnchorIndex)
+                } finally {
+                    autoScrolling = false
+                }
                 initiallyPositionedConversationId = conversationId
-                shouldStickToBottom = true
+                followBottom = true
             }
 
-            // Update stick-to-bottom when user scrolls
+            // Stop following as soon as the user scrolls away; resume when they
+            // settle back at the bottom.
             LaunchedEffect(listState) {
-                snapshotFlow { listState.isScrollInProgress to isNearBottom }
-                    .collectLatest { (isScrolling, nearBottom) ->
-                        if (isScrolling) {
-                            shouldStickToBottom = nearBottom
+                snapshotFlow {
+                    Triple(
+                        listState.isScrollInProgress,
+                        listState.canScrollForward,
+                        autoScrolling
+                    )
+                }.collect { (isScrolling, canScrollForward, isAutoScrolling) ->
+                    if (isAutoScrolling) return@collect
+                    if (isScrolling) {
+                        if (canScrollForward) {
+                            followBottom = false
                         }
+                    } else if (!canScrollForward) {
+                        followBottom = true
                     }
-            }
-
-            // When streaming message changes, re-evaluate stick
-            LaunchedEffect(state.streamingMessage?.id) {
-                if (shouldStickToBottom || isNearBottom) {
-                    shouldStickToBottom = true
                 }
             }
 
-            // Auto-scroll: when messages or streaming content changes, scroll to bottom if sticking
-            LaunchedEffect(
-                shouldStickToBottom,
-                state.messages.size,
-                state.streamingMessage?.content?.length,
-                state.streamingMessage?.reasoning?.length,
-                state.streamingMessage?.toolTrace?.length
-            ) {
-                if (shouldStickToBottom && !listState.isScrollInProgress) {
-                    val lastIndex = listState.layoutInfo.totalItemsCount - 1
-                    if (lastIndex >= 0) {
-                        listState.animateScrollToItem(lastIndex)
+            // Auto-scroll only while following; reading position is preserved otherwise.
+            // Conflate rapid streaming updates into the latest scroll request instead of
+            // restarting the effect and canceling an in-flight scroll for every token.
+            LaunchedEffect(listState) {
+                snapshotFlow {
+                    ChatScrollRequest(
+                        followBottom = followBottom,
+                        anchorIndex = latestBottomAnchorIndex,
+                        contentLength = latestState.streamingMessage?.content?.length ?: 0,
+                        reasoningLength = latestState.streamingMessage?.reasoning?.length ?: 0,
+                        toolTraceLength = latestState.streamingMessage?.toolTrace?.length ?: 0,
+                        overlayHeight = bottomOverlayHeightPx
+                    )
+                }.conflate().collect { request ->
+                    if (!request.followBottom) return@collect
+                    autoScrolling = true
+                    try {
+                        listState.scrollToItem(request.anchorIndex)
+                    } finally {
+                        autoScrolling = false
                     }
                 }
             }
@@ -472,12 +483,13 @@ fun AiChatScreen(
                                     SmallPlainButton(
                                         onClick = {
                                             scope.launch {
-                                                val lastIndex =
-                                                    listState.layoutInfo.totalItemsCount - 1
-                                                if (lastIndex >= 0) {
-                                                    listState.animateScrollToItem(lastIndex)
+                                                autoScrolling = true
+                                                try {
+                                                    listState.animateScrollToItem(bottomAnchorIndex)
+                                                } finally {
+                                                    autoScrolling = false
                                                 }
-                                                shouldStickToBottom = true
+                                                followBottom = true
                                             }
                                         },
                                         icon = Icons.Default.KeyboardArrowDown,
@@ -1138,3 +1150,12 @@ private fun AiChatEffectHandler(
         }
     }
 }
+
+private data class ChatScrollRequest(
+    val followBottom: Boolean,
+    val anchorIndex: Int,
+    val contentLength: Int,
+    val reasoningLength: Int,
+    val toolTraceLength: Int,
+    val overlayHeight: Int
+)
