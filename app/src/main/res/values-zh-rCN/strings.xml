@@ -2438,6 +2438,8 @@
     <string name="ai_send">发送</string>
     <string name="ai_chat_input_hint">输入问题…</string>
     <string name="ai_chat_empty">开始一段对话</string>
+    <string name="ai_chat_save_failed">消息保存失败</string>
+    <string name="ai_chat_save_retrying">正在重试…</string>
     <string name="ai_regenerate">重新生成</string>
     <string name="ai_thinking_mode">思考模式</string>
     <string name="ai_thinking_strength">强度</string>

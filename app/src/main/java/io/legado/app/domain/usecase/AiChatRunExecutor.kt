@@ -3,7 +3,6 @@ package io.legado.app.domain.usecase
 import io.legado.app.domain.model.AiGenerateRequest
 import io.legado.app.domain.model.AiMessagePart
 import io.legado.app.domain.model.AiToolApprovalState
-import kotlinx.coroutines.CancellationException
 
 internal class AiChatRunExecutor(
     private val generationUseCase: AiChatGenerationUseCase,
@@ -61,24 +60,13 @@ internal class AiChatRunExecutor(
         onToolProgress: suspend () -> Unit
     ): PendingToolRun? {
         val request = progress.request ?: error("Missing AI request")
-        val followUpRequest = try {
-            generationUseCase.executeToolCalls(
-                request = request,
-                assistantContent = progress.fullText.substring(progress.assistantTextStart),
-                toolTrace = progress.toolTrace,
-                toolCalls = pending.toolCalls,
-                onToolTraceUpdate = onToolProgress
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val failure = "工具执行失败：${e.message?.takeIf { it.isNotBlank() } ?: "unknown error"}"
-            val pendingIds = pending.toolCalls.mapTo(mutableSetOf()) { it.id }
-            progress.toolTrace.pendingToolCalls()
-                .filter { it.id in pendingIds }
-                .forEach { progress.toolTrace.appendResult(it.id, failure) }
-            throw e
-        }
+        val followUpRequest = generationUseCase.executeToolCalls(
+            request = request,
+            assistantContent = progress.fullText.substring(progress.assistantTextStart),
+            toolTrace = progress.toolTrace,
+            toolCalls = pending.toolCalls,
+            onToolTraceUpdate = onToolProgress
+        )
         progress.request = followUpRequest
         progress.round = pending.round + 1
         progress.assistantTextStart = progress.fullText.length

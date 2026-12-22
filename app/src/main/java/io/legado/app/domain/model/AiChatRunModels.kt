@@ -32,6 +32,11 @@ sealed interface AiChatRunState {
         val title: String,
         val description: String
     ) : AiChatRunState
+
+    data class PersistenceFailed(
+        val message: String,
+        val retrying: Boolean = false
+    ) : AiChatRunState
 }
 
 data class AiChatRunNotice(

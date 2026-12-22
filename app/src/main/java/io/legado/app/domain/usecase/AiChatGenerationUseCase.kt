@@ -20,6 +20,9 @@ import io.legado.app.domain.model.AiToolApprovalState
 import io.legado.app.domain.model.AiToolCall
 import io.legado.app.domain.model.toolParts
 import io.legado.app.utils.GSON
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Encapsulates chat generation logic: request building, streaming, and tool execution.
@@ -87,14 +90,48 @@ class AiChatGenerationUseCase(
         toolCalls: List<AiToolCall>,
         onToolTraceUpdate: suspend () -> Unit
     ): AiGenerateRequest {
-        val toolResultMessages = toolCalls.map { toolCall ->
+        val toolResultMessages = mutableListOf<AiMessage>()
+        toolCalls.forEachIndexed { index, toolCall ->
+            currentCoroutineContext().ensureActive()
+            val remainingIds = toolCalls.subList(index + 1, toolCalls.size).map { it.id }
             toolTrace.markExecuting(toolCall.id)
-            onToolTraceUpdate()
-            val result = aiToolGateway.execute(toolCall)
+            try {
+                onToolTraceUpdate()
+                currentCoroutineContext().ensureActive()
+            } catch (e: Exception) {
+                toolTrace.markNotExecuted(
+                    toolCalls.drop(index).map { it.id },
+                    TOOL_CHECKPOINT_FAILED
+                )
+                throw e
+            }
+            val result = try {
+                aiToolGateway.execute(toolCall)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (toolError: Exception) {
+                val failure = "工具执行失败：${toolError.message?.takeIf { it.isNotBlank() } ?: "unknown error"}"
+                toolTrace.appendResult(toolCall.id, failure)
+                toolTrace.markNotExecuted(remainingIds, TOOL_NOT_EXECUTED_AFTER_FAILURE)
+                try {
+                    onToolTraceUpdate()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 最终结算时会再次尝试保存失败信息
+                }
+                throw toolError
+            }
             val truncated = result.content.truncateToolOutput()
-            toolTrace.appendResult(result.callId, truncated)
-            onToolTraceUpdate()
-            AiMessage(
+            toolTrace.appendResult(toolCall.id, truncated)
+            try {
+                currentCoroutineContext().ensureActive()
+                onToolTraceUpdate()
+            } catch (e: Exception) {
+                toolTrace.markNotExecuted(remainingIds, TOOL_NOT_EXECUTED_AFTER_FAILURE)
+                throw e
+            }
+            toolResultMessages += AiMessage(
                 role = AiMessageRole.TOOL,
                 content = truncated,
                 toolCallId = result.callId,
@@ -259,6 +296,8 @@ class AiChatGenerationUseCase(
     companion object {
         const val MAX_HISTORY_MESSAGES = 12
         const val MAX_TOOL_OUTPUT_CHARS = 8_000
+        const val TOOL_CHECKPOINT_FAILED = "工具执行前保存失败，此工具未执行。"
+        const val TOOL_NOT_EXECUTED_AFTER_FAILURE = "前序步骤失败，此工具未执行。"
     }
 }
 
@@ -298,10 +337,27 @@ class ToolTraceBuilder {
         return toString()
     }
 
-    fun markExecuting(id: String): String {
-        calls[id]?.executing = true
-        invalidateCache()
-        return toString()
+    fun markExecuting(id: String) {
+        calls[id]?.let { call ->
+            if (call.result == null && call.notExecutedReason == null) {
+                call.executing = true
+                invalidateCache()
+            }
+        }
+    }
+
+    fun markNotExecuted(ids: Collection<String>, reason: String) {
+        var changed = false
+        ids.forEach { id ->
+            calls[id]?.let { call ->
+                if (call.result == null && call.notExecutedReason == null) {
+                    call.executing = false
+                    call.notExecutedReason = reason
+                    changed = true
+                }
+            }
+        }
+        if (changed) invalidateCache()
     }
 
     fun appendResult(id: String, result: String): String {
@@ -314,7 +370,9 @@ class ToolTraceBuilder {
     }
 
     fun pendingToolCalls(): List<AiToolCall> {
-        return calls.values.filter { it.result == null }.mapNotNull { call ->
+        return calls.values.filter {
+            it.result == null && it.notExecutedReason == null
+        }.mapNotNull { call ->
             val name = call.name.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             AiToolCall(
                 id = call.id,
@@ -333,9 +391,10 @@ class ToolTraceBuilder {
                 toolCallId = call.id,
                 toolName = name,
                 input = call.arguments.toString().ifBlank { "{}" },
-                output = call.result ?: "",
+                output = call.notExecutedReason ?: call.result.orEmpty(),
                 rawType = call.rawType.ifBlank { "tool_call" },
                 approvalState = when {
+                    call.notExecutedReason != null -> AiToolApprovalState.DENIED
                     call.result != null -> AiToolApprovalState.AUTO
                     call.executing -> AiToolApprovalState.APPROVED
                     else -> AiToolApprovalState.PENDING
@@ -381,7 +440,7 @@ class ToolTraceBuilder {
                     append('\n')
                     append(call.arguments)
                 }
-                call.result?.takeIf { it.isNotBlank() }?.let {
+                (call.notExecutedReason ?: call.result)?.takeIf { it.isNotBlank() }?.let {
                     append('\n')
                     append("Result: ")
                     append(it.take(2000))
@@ -397,7 +456,8 @@ internal data class ToolCallTrace(
     var name: String = "",
     val arguments: StringBuilder = StringBuilder(),
     var result: String? = null,
-    var executing: Boolean = false
+    var executing: Boolean = false,
+    var notExecutedReason: String? = null
 )
 
 data class PendingToolRun(

@@ -138,9 +138,25 @@ class AiChatRunManager(
                     job.start()
                     run to job
                 }
+                is AiChatRunState.PersistenceFailed -> return
             }
         }
-        watch.second.invokeOnCompletion { removeRun(watch.first) }
+        watch.second.invokeOnCompletion { finishStoppedRun(watch.first) }
+    }
+
+    private fun finishStoppedRun(run: ActiveRun) {
+        synchronized(lock) {
+            if (runs[run.conversationId] === run &&
+                run.snapshot.state is AiChatRunState.PersistenceFailed
+            ) {
+                run.job = null
+                publishLocked()
+            } else if (runs[run.conversationId] === run) {
+                run.draftJob?.cancel()
+                runs.remove(run.conversationId)
+                publishLocked()
+            }
+        }
     }
 
     private suspend fun settleStoppedAwaiting(
@@ -501,7 +517,7 @@ class AiChatRunManager(
         progress: AiChatRunExecutor.Progress
     ) {
         publishProgress(run, progress)
-        flushDraftIfDirty(run)
+        flushDraftStrict(run)
     }
 
     private suspend fun settleRun(
@@ -512,8 +528,12 @@ class AiChatRunManager(
         rejectedParts: List<AiMessagePart>? = null
     ) {
         withContext(NonCancellable) {
+            var keepRun = false
             try {
-                synchronized(lock) { run.draftJob?.cancel() }
+                synchronized(lock) {
+                    run.draftJob?.cancel()
+                    run.draftJob = null
+                }
                 val cancelIntent = synchronized(lock) { run.cancelIntent }
                 if (cancelIntent != CancelIntent.DELETE) {
                     val effectiveEnd = if (cancelIntent == CancelIntent.STOP) {
@@ -524,46 +544,31 @@ class AiChatRunManager(
                     val parts = resolveParts(progress, effectiveEnd, rejectedParts)
                     val parentId = progress.parentMessageId
                     if (parentId != null && parts != null) {
-                        val saveError = runCatching {
-                            saveAssistant(run, parentId, parts, progress.thinkingDuration)
-                        }.exceptionOrNull()
-                        if (saveError != null) {
-                            val markedInterrupted = runCatching {
-                                run.draftMutex.withLock {
-                                    aiChatGateway.markStreamingMessageInterrupted(
-                                        messageId = run.assistantMessageId,
-                                        parentMessageId = parentId,
-                                        parts = parts,
-                                        thinkingDuration = progress.thinkingDuration
-                                    )
-                                }
-                            }.getOrDefault(false)
-                            if (!markedInterrupted) {
-                                // 转换失败时至少刷新草稿，留给下次启动恢复
-                                runCatching {
-                                    run.draftMutex.withLock {
-                                        aiChatGateway.updateStreamingMessage(
-                                            messageId = run.assistantMessageId,
-                                            parts = parts,
-                                            thinkingDuration = progress.thinkingDuration
-                                        )
-                                    }
-                                }
+                        val result = persistFinal(
+                            run = run,
+                            parentMessageId = parentId,
+                            parts = parts,
+                            thinkingDuration = progress.thinkingDuration
+                        )
+                        if (result.persisted) {
+                            if (titleCandidate != null && parts.hasMeaningfulContent()) {
+                                launchTitle(
+                                    run.conversationId,
+                                    titleCandidate,
+                                    parts.textContent()
+                                )
                             }
-                            enqueueNotice(
-                                run.conversationId,
-                                if (markedInterrupted) {
-                                    "消息保存失败，已保留生成内容。"
-                                } else {
-                                    "消息保存失败，内容将在下次启动时恢复。"
-                                }
-                            )
-                        }
-                        if (titleCandidate != null && parts.hasMeaningfulContent()) {
-                            launchTitle(
-                                run.conversationId,
-                                titleCandidate,
-                                parts.textContent()
+                        } else {
+                            keepRun = true
+                            retainPersistenceFailure(
+                                run = run,
+                                pending = PendingFinalSave(
+                                    parentMessageId = parentId,
+                                    parts = parts,
+                                    thinkingDuration = progress.thinkingDuration,
+                                    titleCandidate = titleCandidate
+                                ),
+                                errorMessage = result.errorMessage ?: "Save failed"
                             )
                         }
                     } else {
@@ -571,7 +576,156 @@ class AiChatRunManager(
                     }
                 }
             } finally {
-                removeRun(run)
+                if (!keepRun) {
+                    removeRun(run)
+                }
+            }
+        }
+    }
+
+    private suspend fun persistFinal(
+        run: ActiveRun,
+        parentMessageId: String,
+        parts: List<AiMessagePart>,
+        thinkingDuration: Int
+    ): PersistFinalResult {
+        val saveError = try {
+            saveAssistant(run, parentMessageId, parts, thinkingDuration)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e
+        }
+        if (saveError == null) {
+            return PersistFinalResult(persisted = true)
+        }
+
+        var markError: Throwable? = null
+        val markedInterrupted = try {
+            run.draftMutex.withLock {
+                aiChatGateway.markStreamingMessageInterrupted(
+                    messageId = run.assistantMessageId,
+                    parentMessageId = parentMessageId,
+                    parts = parts,
+                    thinkingDuration = thinkingDuration
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            markError = e
+            false
+        }
+        if (markedInterrupted) {
+            enqueueNotice(run.conversationId, "消息保存失败，已保留生成内容。")
+            return PersistFinalResult(persisted = true)
+        }
+
+        // 转换失败时至少刷新草稿，留给下次启动恢复
+        try {
+            run.draftMutex.withLock {
+                aiChatGateway.updateStreamingMessage(
+                    messageId = run.assistantMessageId,
+                    parts = parts,
+                    thinkingDuration = thinkingDuration
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 当前进程保留 PersistenceFailed 状态，允许重试
+        }
+
+        val errorMessage = saveError.message?.takeIf { it.isNotBlank() }
+            ?: markError?.message?.takeIf { it.isNotBlank() }
+            ?: "Save failed"
+        return PersistFinalResult(persisted = false, errorMessage = errorMessage)
+    }
+
+    private fun retainPersistenceFailure(
+        run: ActiveRun,
+        pending: PendingFinalSave,
+        errorMessage: String
+    ) {
+        synchronized(lock) {
+            if (runs[run.conversationId] !== run) return
+            run.job = null
+            run.pending = null
+            run.pendingFinalSave = pending
+            run.draftParts = pending.parts
+            run.draftThinkingDuration = pending.thinkingDuration
+            run.draftDirty = false
+            run.snapshot = run.snapshot.copy(
+                state = AiChatRunState.PersistenceFailed(errorMessage),
+                parts = pending.parts,
+                thinkingDuration = pending.thinkingDuration
+            )
+            publishLocked()
+        }
+    }
+
+    fun retryFinalSave(conversationId: String, runId: String) {
+        val job = synchronized(lock) {
+            val run = runs[conversationId]?.takeIf { it.runId == runId } ?: return
+            val state = run.snapshot.state as? AiChatRunState.PersistenceFailed ?: return
+            if (state.retrying || run.job != null) return
+            run.snapshot = run.snapshot.copy(state = state.copy(retrying = true))
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                retryFinalSaveJob(run)
+            }
+            run.job = job
+            publishLocked()
+            job
+        }
+        job.start()
+    }
+
+    private suspend fun retryFinalSaveJob(run: ActiveRun) {
+        val pending = synchronized(lock) { run.pendingFinalSave } ?: return
+        val result = try {
+            persistFinal(
+                run = run,
+                parentMessageId = pending.parentMessageId,
+                parts = pending.parts,
+                thinkingDuration = pending.thinkingDuration
+            )
+        } catch (e: CancellationException) {
+            synchronized(lock) {
+                if (runs[run.conversationId] === run) {
+                    run.job = null
+                    val state = run.snapshot.state
+                    if (state is AiChatRunState.PersistenceFailed) {
+                        run.snapshot = run.snapshot.copy(state = state.copy(retrying = false))
+                    }
+                    publishLocked()
+                }
+            }
+            throw e
+        }
+        if (result.persisted) {
+            val titleCandidate = pending.titleCandidate
+            if (titleCandidate != null && pending.parts.hasMeaningfulContent()) {
+                launchTitle(
+                    run.conversationId,
+                    titleCandidate,
+                    pending.parts.textContent()
+                )
+            }
+            synchronized(lock) {
+                run.pendingFinalSave = null
+            }
+            removeRun(run)
+        } else {
+            val errorMessage = result.errorMessage ?: "Save failed"
+            synchronized(lock) {
+                if (runs[run.conversationId] === run) {
+                    run.job = null
+                    run.snapshot = run.snapshot.copy(
+                        state = AiChatRunState.PersistenceFailed(errorMessage)
+                    )
+                    publishLocked()
+                }
             }
         }
     }
@@ -597,6 +751,7 @@ class AiChatRunManager(
                 is AiMessagePart.Reasoning -> part.text.isNotBlank()
                 is AiMessagePart.Tool -> {
                     part.output.isNotBlank() ||
+                        part.approvalState == AiToolApprovalState.AUTO ||
                         part.approvalState == AiToolApprovalState.APPROVED
                 }
                 is AiMessagePart.BookResult -> true
@@ -690,9 +845,24 @@ class AiChatRunManager(
     }
 
     private suspend fun flushDraftIfDirty(run: ActiveRun) {
+        flushDraft(run, throwOnFailure = false)
+    }
+
+    private suspend fun flushDraftStrict(run: ActiveRun) {
+        flushDraft(run, throwOnFailure = true)
+    }
+
+    private suspend fun flushDraft(run: ActiveRun, throwOnFailure: Boolean) {
         run.draftMutex.withLock {
+            val active = synchronized(lock) { runs[run.conversationId] === run }
+            if (!active) {
+                if (throwOnFailure) {
+                    throw CancellationException("AI chat run is no longer active")
+                }
+                return@withLock
+            }
             val snapshot = synchronized(lock) {
-                if (!run.draftDirty || runs[run.conversationId] !== run) {
+                if (!run.draftDirty) {
                     null
                 } else {
                     run.draftDirty = false
@@ -706,13 +876,19 @@ class AiChatRunManager(
                     thinkingDuration = snapshot.second
                 )
             } catch (e: CancellationException) {
+                restoreDraftDirty(run)
                 throw e
-            } catch (_: Exception) {
-                synchronized(lock) {
-                    if (runs[run.conversationId] === run) {
-                        run.draftDirty = true
-                    }
-                }
+            } catch (e: Exception) {
+                restoreDraftDirty(run)
+                if (throwOnFailure) throw e
+            }
+        }
+    }
+
+    private fun restoreDraftDirty(run: ActiveRun) {
+        synchronized(lock) {
+            if (runs[run.conversationId] === run) {
+                run.draftDirty = true
             }
         }
     }
@@ -907,6 +1083,18 @@ class AiChatRunManager(
         val titleCandidate: TitleCandidate?
     )
 
+    private data class PendingFinalSave(
+        val parentMessageId: String,
+        val parts: List<AiMessagePart>,
+        val thinkingDuration: Int,
+        val titleCandidate: TitleCandidate?
+    )
+
+    private data class PersistFinalResult(
+        val persisted: Boolean,
+        val errorMessage: String? = null
+    )
+
     private class ActiveRun(
         val conversationId: String,
         val runId: String,
@@ -934,6 +1122,7 @@ class AiChatRunManager(
         var draftThinkingDuration: Int = 0
         var draftDirty: Boolean = false
         var pending: PendingContinuation? = null
+        var pendingFinalSave: PendingFinalSave? = null
         var cancelIntent: CancelIntent? = null
     }
 

@@ -2382,6 +2382,8 @@
     <string name="ai_send">Send</string>
     <string name="ai_chat_input_hint">Ask anything…</string>
     <string name="ai_chat_empty">Start a conversation</string>
+    <string name="ai_chat_save_failed">Could not save message</string>
+    <string name="ai_chat_save_retrying">Saving…</string>
     <string name="ai_regenerate">Regenerate</string>
     <string name="ai_thinking_mode">Thinking</string>
     <string name="ai_thinking_strength">Strength</string>
