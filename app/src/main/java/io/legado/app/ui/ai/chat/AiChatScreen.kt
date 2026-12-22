@@ -7,6 +7,10 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -83,6 +87,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
@@ -188,6 +193,13 @@ fun AiChatScreen(
         LegadoTheme.colorScheme.surface,
         LegadoTheme.colorScheme.secondaryContainer,
         generationGradientProgress
+    )
+    val isKeyboardVisible =
+        WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
+    val horizontalPadding by animateDpAsState(
+        targetValue = if (isKeyboardVisible) 16.dp else 46.dp,
+        animationSpec = tween(durationMillis = 250),
+        label = "AiChatBottomHorizontalPadding"
     )
 
     LaunchedEffect(Unit) {
@@ -481,25 +493,56 @@ fun AiChatScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
 
-                            state.pendingToolConfirmation?.let { confirmation ->
-                                PendingToolConfirmationCard(
-                                    confirmation = confirmation,
-                                    onConfirm = {
-                                        onIntent(AiChatIntent.ConfirmPendingTool(confirmation.runId))
-                                    },
-                                    onReject = {
-                                        onIntent(AiChatIntent.RejectPendingTool(confirmation.runId))
-                                    }
-                                )
+                            val pendingConfirmation = state.pendingToolConfirmation
+                            var lastConfirmation by remember {
+                                mutableStateOf<AiToolConfirmationUi?>(null)
+                            }
+                            LaunchedEffect(pendingConfirmation) {
+                                if (pendingConfirmation != null) {
+                                    lastConfirmation = pendingConfirmation
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = pendingConfirmation != null,
+                                enter = fadeIn(tween(durationMillis = 200)) +
+                                    expandVertically(
+                                        expandFrom = Alignment.Bottom,
+                                        animationSpec = tween(durationMillis = 220)
+                                    ),
+                                exit = fadeOut(tween(durationMillis = 160)) +
+                                    shrinkVertically(
+                                        shrinkTowards = Alignment.Bottom,
+                                        animationSpec = tween(durationMillis = 200)
+                                    )
+                            ) {
+                                val confirmation = pendingConfirmation ?: lastConfirmation
+                                if (confirmation != null) {
+                                    PendingToolConfirmationCard(
+                                        confirmation = confirmation,
+                                        horizontalPadding = horizontalPadding,
+                                        onConfirm = {
+                                            onIntent(
+                                                AiChatIntent.ConfirmPendingTool(confirmation.runId)
+                                            )
+                                        },
+                                        onReject = {
+                                            onIntent(
+                                                AiChatIntent.RejectPendingTool(confirmation.runId)
+                                            )
+                                        }
+                                    )
+                                }
                             }
                             state.readingContext?.let { ctx ->
                                 ReadingContextBar(
                                     context = ctx,
+                                    horizontalPadding = horizontalPadding,
                                     onClear = { onIntent(AiChatIntent.SetReadingContext(null)) }
                                 )
                             }
                             ChatInputBar(
                                 value = draft,
+                                horizontalPadding = horizontalPadding,
                                 showStop = state.isRunActive,
                                 isLocked = state.isRunActive || state.currentConversationId == null,
                                 reasoningLevel = state.reasoningLevel,
@@ -619,14 +662,19 @@ fun AiChatScreen(
 @Composable
 private fun PendingToolConfirmationCard(
     confirmation: AiToolConfirmationUi,
+    horizontalPadding: Dp,
     onConfirm: () -> Unit,
     onReject: () -> Unit
 ) {
     GlassCard(
-        containerColor = LegadoTheme.colorScheme.tertiaryContainer,
+        containerColor = LegadoTheme.colorScheme.tertiaryContainer.copy(alpha = 0.88f),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp)
+            .padding(
+                start = horizontalPadding,
+                end = horizontalPadding,
+                bottom = 8.dp
+            )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             AppText(
@@ -906,15 +954,9 @@ private fun ChatMessageItem(
 @Composable
 private fun ReadingContextBar(
     context: AiChatReadingContext,
+    horizontalPadding: Dp,
     onClear: () -> Unit
 ) {
-    val isKeyboardVisible =
-        WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
-    val horizontalPadding by animateDpAsState(
-        targetValue = if (isKeyboardVisible) 16.dp else 46.dp,
-        animationSpec = tween(durationMillis = 250),
-        label = "AiChatContextHorizontalPadding"
-    )
     val label = remember(context) {
         buildString {
             append(context.bookName)
@@ -974,6 +1016,7 @@ private fun ReadingContextBar(
 @Composable
 private fun ChatInputBar(
     value: String,
+    horizontalPadding: Dp,
     showStop: Boolean,
     isLocked: Boolean,
     reasoningLevel: AiReasoningLevel,
@@ -984,11 +1027,6 @@ private fun ChatInputBar(
 ) {
     val isKeyboardVisible =
         WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
-    val horizontalPadding by animateDpAsState(
-        targetValue = if (isKeyboardVisible) 16.dp else 46.dp,
-        animationSpec = tween(durationMillis = 250),
-        label = "AiChatInputHorizontalPadding"
-    )
     val bottomPadding by animateDpAsState(
         targetValue = if (isKeyboardVisible) 16.dp else 32.dp,
         animationSpec = tween(durationMillis = 250),
