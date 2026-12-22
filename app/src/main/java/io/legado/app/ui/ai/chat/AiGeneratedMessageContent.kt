@@ -66,13 +66,19 @@ fun AiGeneratedMessageContent(
     val groupedParts = remember(message.parts, message.thinkingDuration) {
         message.parts.groupMessageParts(message.thinkingDuration)
     }
-    val reasoningSteps = groupedParts
-        .filterIsInstance<AiMessagePartBlock.ThinkingBlock>()
-        .flatMap { block -> block.steps.filterIsInstance<AiThinkingStep.ReasoningStep>() }
-    val toolSteps = groupedParts
-        .filterIsInstance<AiMessagePartBlock.ThinkingBlock>()
-        .flatMap { block -> block.steps.filterIsInstance<AiThinkingStep.ToolStep>() }
-    val contentBlocks = groupedParts.filterIsInstance<AiMessagePartBlock.ContentBlock>()
+    val reasoningSteps = remember(groupedParts) {
+        groupedParts
+            .filterIsInstance<AiMessagePartBlock.ThinkingBlock>()
+            .flatMap { block -> block.steps.filterIsInstance<AiThinkingStep.ReasoningStep>() }
+    }
+    val toolSteps = remember(groupedParts) {
+        groupedParts
+            .filterIsInstance<AiMessagePartBlock.ThinkingBlock>()
+            .flatMap { block -> block.steps.filterIsInstance<AiThinkingStep.ToolStep>() }
+    }
+    val contentBlocks = remember(groupedParts) {
+        groupedParts.filterIsInstance<AiMessagePartBlock.ContentBlock>()
+    }
 
     Column(
         modifier = modifier.animateContentSize()
