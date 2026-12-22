@@ -512,11 +512,13 @@ class AiChatRunManager(
                         if (!saved) {
                             // 保留并刷新 STREAMING 草稿，下次启动恢复，不静默丢失内容
                             runCatching {
-                                aiChatGateway.updateStreamingMessage(
-                                    messageId = run.assistantMessageId,
-                                    parts = parts,
-                                    thinkingDuration = progress.thinkingDuration
-                                )
+                                run.draftMutex.withLock {
+                                    aiChatGateway.updateStreamingMessage(
+                                        messageId = run.assistantMessageId,
+                                        parts = parts,
+                                        thinkingDuration = progress.thinkingDuration
+                                    )
+                                }
                             }
                         }
                         if (titleCandidate != null && progress.fullText.isNotBlank()) {
