@@ -22,11 +22,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -51,8 +48,8 @@ class AiChatRunManager(
     private val _deletingConversations = MutableStateFlow<Set<String>>(emptySet())
     val deletingConversations: StateFlow<Set<String>> = _deletingConversations.asStateFlow()
 
-    private val _notices = MutableSharedFlow<AiChatRunNotice>(extraBufferCapacity = 16)
-    val notices: SharedFlow<AiChatRunNotice> = _notices.asSharedFlow()
+    private val _notices = MutableStateFlow<Map<String, List<AiChatRunNotice>>>(emptyMap())
+    val notices: StateFlow<Map<String, List<AiChatRunNotice>>> = _notices.asStateFlow()
 
     fun startNewMessage(
         conversationId: String,
@@ -168,12 +165,7 @@ class AiChatRunManager(
                     }
                 }
             } catch (e: Exception) {
-                _notices.tryEmit(
-                    AiChatRunNotice(
-                        conversationId = conversationId,
-                        message = e.message ?: "Failed to delete chat"
-                    )
-                )
+                enqueueNotice(conversationId, e.message ?: "Failed to delete chat")
             } finally {
                 synchronized(lock) {
                     deleting.remove(conversationId)
@@ -566,7 +558,34 @@ class AiChatRunManager(
     }
 
     private fun notify(run: ActiveRun, message: String) {
-        _notices.tryEmit(AiChatRunNotice(run.conversationId, message))
+        enqueueNotice(run.conversationId, message)
+    }
+
+    private fun enqueueNotice(conversationId: String, message: String) {
+        val notice = AiChatRunNotice(
+            id = newId("notice"),
+            conversationId = conversationId,
+            message = message
+        )
+        synchronized(lock) {
+            val current = _notices.value
+            _notices.value = current +
+                (conversationId to (current[conversationId].orEmpty() + notice))
+        }
+    }
+
+    fun acknowledgeNotice(conversationId: String, noticeId: String) {
+        synchronized(lock) {
+            val current = _notices.value
+            val conversationNotices = current[conversationId] ?: return
+            val remaining = conversationNotices.filterNot { it.id == noticeId }
+            if (remaining.size == conversationNotices.size) return
+            _notices.value = if (remaining.isEmpty()) {
+                current - conversationId
+            } else {
+                current + (conversationId to remaining)
+            }
+        }
     }
 
     private fun AiChatMessage.toPromptMessage(): AiChatPromptMessage {

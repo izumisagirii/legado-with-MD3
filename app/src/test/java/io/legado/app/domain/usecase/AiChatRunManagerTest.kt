@@ -77,6 +77,27 @@ class AiChatRunManagerTest {
         assertEquals("工具执行失败：boom", toolPart.output)
         assertNotEquals(AiToolApprovalState.PENDING, toolPart.approvalState)
         assertEquals(0, text.generateCalls.get())
+
+        val notice = manager.notices.value["chat"]?.single()
+        assertEquals("boom", notice?.message)
+        manager.acknowledgeNotice("chat", notice!!.id)
+        assertTrue(manager.notices.value["chat"].isNullOrEmpty())
+    }
+
+    @Test
+    fun `delete failure notice persists until acknowledged`() = runBlocking {
+        val chat = FakeAiChatGateway().apply { deleteFailure = "delete failed" }
+        val manager = newManager(chat, FakeAiTextGateway(emptyList()), FakeAiToolGateway())
+
+        manager.deleteConversation("chat")
+
+        val notice = withTimeout(5_000) {
+            manager.notices.first { !it["chat"].isNullOrEmpty() }["chat"]!!.single()
+        }
+        assertEquals("delete failed", notice.message)
+
+        manager.acknowledgeNotice("chat", notice.id)
+        assertTrue(manager.notices.value["chat"].isNullOrEmpty())
     }
 
     @Test
@@ -221,6 +242,7 @@ class AiChatRunManagerTest {
         private val messages = mutableListOf<AiChatMessage>()
         private var nextId = 1
         private var nextCreatedAt = 10L
+        var deleteFailure: String? = null
 
         val allMessages: List<AiChatMessage> get() = synchronized(this) { messages.toList() }
 
@@ -315,6 +337,7 @@ class AiChatRunManagerTest {
 
         override suspend fun deleteConversation(conversationId: String) {
             synchronized(this) {
+                deleteFailure?.let { error(it) }
                 conversations.removeAll { it.id == conversationId }
                 messages.removeAll { it.conversationId == conversationId }
                 conversationsFlow.value = conversations.toList()

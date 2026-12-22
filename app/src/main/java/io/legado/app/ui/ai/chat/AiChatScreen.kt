@@ -205,6 +205,18 @@ fun AiChatScreen(
         }
     }
 
+    LaunchedEffect(state.pendingNotice?.id) {
+        val notice = state.pendingNotice ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = snackbarActionLabel
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            errorDialogMessage = notice.message
+        }
+        onIntent(AiChatIntent.AcknowledgeNotice(notice.id))
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {

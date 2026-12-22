@@ -7,6 +7,7 @@ import io.legado.app.data.entities.AiChatConversation
 import io.legado.app.data.entities.AiChatMessage
 import io.legado.app.domain.gateway.AiChatGateway
 import io.legado.app.domain.gateway.AiProfileGateway
+import io.legado.app.domain.model.AiChatRunNotice
 import io.legado.app.domain.model.AiChatRunSnapshot
 import io.legado.app.domain.model.AiChatRunState
 import io.legado.app.domain.model.AiMessagePart
@@ -57,7 +58,7 @@ class AiChatViewModel(
     init {
         observeConversations()
         observeCurrentMessages()
-        observeRunNotices()
+        observePendingNotices()
     }
 
     fun onIntent(intent: AiChatIntent) {
@@ -68,6 +69,7 @@ class AiChatViewModel(
             is AiChatIntent.StopGenerating -> stopGenerating(intent.runId)
             is AiChatIntent.ConfirmPendingTool -> confirmPendingTool(intent.runId)
             is AiChatIntent.RejectPendingTool -> rejectPendingTool(intent.runId)
+            is AiChatIntent.AcknowledgeNotice -> acknowledgeNotice(intent.noticeId)
             is AiChatIntent.UpdateReasoningLevel -> updateReasoningLevel(intent.level)
             is AiChatIntent.RegenerateMessage -> regenerateMessage(intent.messageId)
             is AiChatIntent.SwitchBranch -> switchBranch(intent.messageId)
@@ -152,6 +154,7 @@ class AiChatViewModel(
                 currentConversationId = null,
                 streamingMessage = null,
                 pendingToolConfirmation = null,
+                pendingNotice = null,
                 isSending = false,
                 isRunActive = false,
                 activeRunId = null
@@ -208,15 +211,27 @@ class AiChatViewModel(
         }
     }
 
-    private fun observeRunNotices() {
+    private fun observePendingNotices() {
         viewModelScope.launch {
-            runManager.notices.collect { notice ->
-                if (notice.conversationId == currentConversationId.value) {
-                    _effects.tryEmit(AiChatEffect.ShowMessage(notice.message))
-                }
+            combine(currentConversationId, runManager.notices) { conversationId, notices ->
+                conversationId
+                    ?.let { notices[it]?.firstOrNull() }
+                    ?.toUiNotice()
             }
+                .distinctUntilChanged()
+                .collect { notice ->
+                    _uiState.update { it.copy(pendingNotice = notice) }
+                }
         }
     }
+
+    private fun acknowledgeNotice(noticeId: String) {
+        val conversationId = currentConversationId.value ?: return
+        runManager.acknowledgeNotice(conversationId, noticeId)
+    }
+
+    private fun AiChatRunNotice.toUiNotice(): AiChatNoticeUi =
+        AiChatNoticeUi(id = id, message = message)
 
     private fun createConversation() {
         if (creatingConversation) return
@@ -239,12 +254,14 @@ class AiChatViewModel(
         currentConversationId.value = id
         streamingToolTraceCache = null
         val active = runManager.activeRuns.value[id]
+        val pendingNotice = runManager.notices.value[id]?.firstOrNull()?.toUiNotice()
         _uiState.update { current ->
             current.copy(
                 messages = persistentListOf(),
                 currentConversationId = id,
                 streamingMessage = active?.toUiMessage(),
                 pendingToolConfirmation = active.toPendingConfirmation(),
+                pendingNotice = pendingNotice,
                 isSending = active?.state is AiChatRunState.Running,
                 isRunActive = active != null,
                 activeRunId = active?.runId,
