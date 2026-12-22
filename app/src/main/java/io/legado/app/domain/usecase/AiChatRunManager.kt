@@ -214,9 +214,7 @@ class AiChatRunManager(
                 throw e
             } catch (e: Exception) {
                 val message = "Stream interrupted: ${e.message ?: "unknown error"}"
-                progress.failureMessage = message
-                notify(run, message)
-                settleRun(run, progress, RunEnd.FAILED, titleCandidate)
+                settleFailure(run, progress, message, RunEnd.FAILED, titleCandidate)
                 return
             }
             if (pending == null) {
@@ -231,11 +229,27 @@ class AiChatRunManager(
             settleRun(run, progress, RunEnd.CANCELED, resolveTitleCandidate(run, progress, titleCandidate))
             throw e
         } catch (e: Exception) {
-            val message = e.message ?: "AI chat failed"
-            progress.failureMessage = message
-            notify(run, message)
-            settleRun(run, progress, RunEnd.FAILED, resolveTitleCandidate(run, progress, titleCandidate))
+            val message = e.message?.takeIf { it.isNotBlank() } ?: "AI chat failed"
+            settleFailure(
+                run = run,
+                progress = progress,
+                message = message,
+                end = RunEnd.FAILED,
+                titleCandidate = resolveTitleCandidate(run, progress, titleCandidate)
+            )
         }
+    }
+
+    private suspend fun settleFailure(
+        run: ActiveRun,
+        progress: AiChatRunExecutor.Progress,
+        message: String,
+        end: RunEnd,
+        titleCandidate: TitleCandidate? = null
+    ) {
+        progress.failureMessage = message
+        notify(run, message)
+        settleRun(run, progress, end, titleCandidate)
     }
 
     private fun resolveTitleCandidate(
@@ -326,8 +340,8 @@ class AiChatRunManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                notify(run, e.message ?: "AI tool failed")
-                settleRun(run, progress, RunEnd.CONTINUATION_FAILED)
+                val message = e.message?.takeIf { it.isNotBlank() } ?: "AI tool failed"
+                settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED)
                 return
             }
             if (nextPending == null) {
@@ -342,8 +356,8 @@ class AiChatRunManager(
             settleRun(run, progress, RunEnd.CANCELED)
             throw e
         } catch (e: Exception) {
-            notify(run, e.message ?: "AI tool failed")
-            settleRun(run, progress, RunEnd.CONTINUATION_FAILED)
+            val message = e.message?.takeIf { it.isNotBlank() } ?: "AI tool failed"
+            settleFailure(run, progress, message, RunEnd.CONTINUATION_FAILED)
         }
     }
 
@@ -424,11 +438,12 @@ class AiChatRunManager(
                         runCatching {
                             saveAssistant(run, parentId, parts, progress.thinkingDuration)
                         }
-                        if (titleCandidate != null) {
-                            val assistantText = parts.textContent()
-                            if (assistantText.isNotBlank()) {
-                                launchTitle(run.conversationId, titleCandidate, assistantText)
-                            }
+                        if (titleCandidate != null && progress.fullText.isNotBlank()) {
+                            launchTitle(
+                                run.conversationId,
+                                titleCandidate,
+                                progress.fullText.toString()
+                            )
                         }
                     }
                 }
@@ -446,23 +461,33 @@ class AiChatRunManager(
         return when (end) {
             RunEnd.REJECTED -> rejectedParts
             RunEnd.COMPLETED,
-            RunEnd.CANCELED,
-            RunEnd.CONTINUATION_FAILED -> if (progress.fullText.isNotEmpty()) {
+            RunEnd.CANCELED -> if (progress.fullText.isNotEmpty()) {
                 partsOf(progress)
             } else {
                 null
             }
-            RunEnd.FAILED -> when {
-                progress.fullText.isNotEmpty() -> partsOf(progress)
-                else -> progress.failureMessage?.takeIf { it.isNotBlank() }?.let { error ->
-                    generationUseCase.buildAssistantParts(
-                        text = "请求失败：$error",
-                        reasoning = progress.fullReasoning.toString(),
-                        toolTrace = progress.toolTrace
-                    )
-                }
-            }
+            RunEnd.FAILED -> failureParts(progress, "AI chat failed")
+            RunEnd.CONTINUATION_FAILED -> failureParts(progress, "AI tool failed")
         }
+    }
+
+    private fun failureParts(
+        progress: AiChatRunExecutor.Progress,
+        fallbackMessage: String
+    ): List<AiMessagePart> {
+        val failure = progress.failureMessage?.takeIf { it.isNotBlank() } ?: fallbackMessage
+        val failureText = "请求失败：$failure"
+        val text = progress.fullText.toString()
+        val combinedText = if (text.isBlank()) {
+            failureText
+        } else {
+            "$text\n\n$failureText"
+        }
+        return generationUseCase.buildAssistantParts(
+            text = combinedText,
+            reasoning = progress.fullReasoning.toString(),
+            toolTrace = progress.toolTrace
+        )
     }
 
     private suspend fun saveAssistant(
