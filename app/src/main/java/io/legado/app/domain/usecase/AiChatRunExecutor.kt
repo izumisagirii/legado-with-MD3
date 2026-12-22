@@ -4,15 +4,11 @@ import io.legado.app.domain.model.AiGenerateRequest
 import io.legado.app.domain.model.AiMessagePart
 import io.legado.app.domain.model.AiToolApprovalState
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 internal class AiChatRunExecutor(
     private val generationUseCase: AiChatGenerationUseCase,
     private val nowMillis: () -> Long = System::currentTimeMillis
 ) {
-    private val confirmedToolMutex = Mutex()
-
     class Progress(val conversationId: String) {
         var parentMessageId: String? = null
         var request: AiGenerateRequest? = null
@@ -64,15 +60,13 @@ internal class AiChatRunExecutor(
     ): PendingToolRun? {
         val request = progress.request ?: error("Missing AI request")
         val followUpRequest = try {
-            confirmedToolMutex.withLock {
-                generationUseCase.executeToolCalls(
-                    request = request,
-                    assistantContent = progress.fullText.substring(progress.assistantTextStart),
-                    toolTrace = progress.toolTrace,
-                    toolCalls = pending.toolCalls,
-                    onToolTraceUpdate = onProgress
-                )
-            }
+            generationUseCase.executeToolCalls(
+                request = request,
+                assistantContent = progress.fullText.substring(progress.assistantTextStart),
+                toolTrace = progress.toolTrace,
+                toolCalls = pending.toolCalls,
+                onToolTraceUpdate = onProgress
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
